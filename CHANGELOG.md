@@ -16,15 +16,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The promotion endpoints now refuse requests if the server cannot decrypt the
   configured API key.
 
+### Changed
+- The plugin refuses to commit to the base branch if push is off and the clone
+  has a remote, because it would lose the commit.
+- An import stops with an error if the configured base branch does not exist.
+
 ### Fixed
-- Committing again after a failed push now pushes the commits that the remote
-  does not have. If the remote branch has moved on, the plugin merges it first,
-  and reports an error if the two conflict.
-- The plugin now reports a push that the remote rejects as a failure, and keeps
-  the pending changes.
-- Commits that never reached the remote now stay on their local branch,
-  including commits made with push turned off. The plugin still recreates a
-  branch from the base after someone merges and deletes it on the remote.
+- If a push fails, or the remote rejects it, the plugin now reports the failure,
+  undoes its local commit and keeps the pending changes. The next attempt
+  commits them again on top of the latest remote branch.
+- Commits made with push turned off now stay on their local branch, and go to
+  the remote with the next commit to that branch after push is on. If the remote
+  branch has changed in the meantime, the plugin stops and explains how to
+  recover. It never merges.
+- If someone rewrites, recreates or deletes a branch on the remote, the plugin
+  no longer publishes the commits that they removed.
+- An import after a failed push no longer moves the feature branch.
+- A channel or library saved again during a commit stays pending.
+- A new clone now uses the configured `remoteName`. Before, the first commits
+  with a name other than `origin` did not reach the remote.
+- A `pushRetryCount` of 0 now means one attempt, not an error.
+- A damaged local branch now gives an error that names the branch and says how
+  to recover.
 
 ## [1.0.1] - 2026-06-12
 
