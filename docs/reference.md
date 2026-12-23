@@ -15,7 +15,7 @@ This page lists the facts about the plugin for the Open Integration Engine (OIE)
 | Node Role | `nodeRole` | `BOTH` |
 | Environment Name | `environmentName` | `dev` |
 | Local Repo Path | `repoPath` | `appdata/git-sync-repo` |
-| Remote URL | `remoteUrl` | Blank, which keeps the repository local |
+| Remote URL | `remoteUrl` | Blank, which keeps the repository local. A new local repository needs a first commit before the plugin can commit to it |
 | Base Branch | `branch` | `main` |
 | Push to remote after each commit | `pushEnabled` | `true` |
 | Authentication Type | `credentialType` | `NONE` |
@@ -56,7 +56,7 @@ The last four settings (Channels, Code Templates, Global Scripts and Channel Gro
 | `pushRetryDelayMs` | `2000` | Wait before the second attempt. It doubles each time, up to 30 seconds |
 | `lastPromotedCommit` | None | The plugin sets this after each clean promotion |
 
-**Saving the settings panel clears every property in this table.** That turns off the API key check and drift tracking, and makes the next import cover everything on the base branch. Set the properties again after you save the panel.
+**Saving the settings panel clears every property in this table.** That turns off the API key check and drift tracking, and makes the next import cover everything on the base branch. That import removes no channels, libraries or groups, so one deleted in Git since the last promotion stays on the target. Set the properties again after you save the panel.
 
 Set them through the standard OIE extension properties API:
 
@@ -110,7 +110,7 @@ Every endpoint is under `/api/extensions/gitsync/` and needs an OIE login.
 |---|---|---|---|
 | `commitHash` | string | Tip of the base branch | Commit to promote from. The plugin resets the working tree to it, so the imported content matches the commit exactly. The request fails if the commit does not exist |
 | `deploy` | boolean | `false` | Deploys the imported channels afterwards |
-| `overwrite` | boolean | `true` | Overwrites channels that someone modified on the target. With `false`, the result reports the skipped channels as errors and does not deploy them |
+| `overwrite` | boolean | `true` | Overwrites channels that someone modified on the target. **Always send this field**, because an XML request that leaves it out arrives as `false`. With `false`, the result reports the skipped channels as errors and does not deploy them |
 | `channelIds` | set | None | Channels to promote. None means all changed channels. It filters channels only, so changed libraries, groups, global scripts and the configuration map still import in full |
 | `dryRun` | boolean | `false` | Previews without applying |
 | `fresh` | boolean | `false` | Recovery mode: ignores `lastPromotedCommit` and imports everything in the commit. **Restore from Main** uses it |
@@ -149,7 +149,7 @@ The example leaves out some fields. Each record also has the artefact ID and typ
 | Global scripts | `ScriptController.setGlobalScripts` | Replaces all four if any changed. A script file missing from Git blanks that script |
 | Configuration map | `ConfigurationController.setConfigurationProperties` | Adds new keys with empty values and the template's comments. Never overwrites an existing value |
 
-An incremental import removes a channel, library or group that Git no longer has. A `fresh` import removes no channels, libraries or groups.
+An incremental import removes a channel, library or group that Git no longer has. An import with no `lastPromotedCommit`, or with `fresh`, removes none of them.
 
 The configuration map imports only when something else changed too. If its merge fails, the result has a warning and the promotion still counts as a success.
 

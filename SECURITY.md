@@ -48,12 +48,12 @@ With `pushEnabled=false`, audit commits exist only in the local clone, and two a
 
 | Protection | How it works |
 |---|---|
-| Credentials encrypted at rest | The plugin encrypts the Git password or token with OIE's `Encryptor` before saving it to the plugin properties database. Saving again does not re-encrypt a stored value, and the console never receives the plaintext. |
+| Credentials encrypted at rest | The plugin encrypts the Git password or token with OIE's `Encryptor` before saving it to the plugin properties database. Saving again does not re-encrypt a stored value, and the console leaves the credential field blank |
 | Clean URLs in logs | The plugin removes the user and token from remote URLs of the form `https://user:token@host/repo.git` before it logs them |
 | No circular sync | A guard marks the thread that runs an import, so the resulting saves do not commit the same change back to Git |
 | No configuration map values | The plugin writes only keys and comments to `config-map-template.json`. Values (credentials, environment secrets) never reach Git |
 | Optional API key on promotion | Set the `apiKey` property (encrypted at rest) to require a second check. Callers of `/promote` and `/promote/preview` must then send a matching `X-GitSync-API-Key` header as well as passing the OIE permission check, or get a 403. Empty means off. [Saving the settings panel clears it](docs/reference.md#properties-the-panel-does-not-show) |
-| Production drift tracking | When you set `driftBranchPattern`, manual edits on the node go to a dedicated branch such as `prod-drift/{date}` instead of a user feature branch. That gives an audit trail for out-of-band changes on production |
+| Production drift tracking | When you set `driftBranchPattern`, manual edits on the node go to a dedicated branch such as `prod-drift/{date}` instead of a user feature branch. That gives an audit trail for out-of-band changes on production. [Saving the settings panel clears it](docs/reference.md#properties-the-panel-does-not-show) |
 | No force push and no automatic `git rebase` | The plugin refuses to rewrite history on the remote. After a squash merge, it recreates a stale local feature branch from the current base tip |
 | Dedicated feature branches | User commits go to `gitsync/{username}/{date}` branches (you can change the pattern). They never go directly to the trunk branch while the pattern names another branch, so a review gate stays between editor and production |
 | Licence audit trail | Every Java source file has an SPDX header (a standard licence tag) for MPL-2.0 |

@@ -7,7 +7,11 @@ audience: Pipeline engineers, adding a step that imports approved OIE changes fr
 
 After a pull request merges, a pipeline can tell the target Open Integration Engine (OIE) server to import the change. It does this with one HTTPS call to the plugin's promotion endpoint.
 
-The target fetches the base branch and imports what changed since its last promotion. It can also deploy the channels, which starts them with the new configuration. The [reference](reference.md#promotion-request) lists every request and response field.
+The target fetches the base branch and imports what changed since its last promotion. The first promotion imports everything.
+
+The call can also deploy the channels, which starts them with the new configuration. The [reference](reference.md#promotion-request) lists every request and response field.
+
+**A promotion also deletes.** It removes any channel, library or group that someone deleted in Git since the last promotion, and a pipeline gets no confirmation prompt. The [preview](#preview-the-change) shows these as `REMOVE` records.
 
 ## Before you start
 

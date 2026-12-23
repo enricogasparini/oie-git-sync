@@ -44,8 +44,8 @@ A **sole developer** writes and maintains this plugin, and publishes it mainly f
 You need OIE 4.5.2 or later and Java 17 or later. To build the ZIP yourself, see [Building from source](CONTRIBUTING.md#building-from-source).
 
 1. Download the latest `gitsync-<version>.zip` from the [Releases](https://github.com/enricogasparini/oie-git-sync/releases) page.
-2. Release ZIPs contain unsigned JARs. For a signed OIE release, [sign the two console JARs](SECURITY.md#jar-signing) first.
-3. Extract the `gitsync/` directory into your OIE `extensions/` directory.
+2. Extract the ZIP. Release ZIPs contain unsigned JARs, so for a signed OIE release, [sign the two console JARs](SECURITY.md#jar-signing) next.
+3. Copy the `gitsync/` directory into your OIE `extensions/` directory.
 4. Restart OIE.
 5. In the admin console, open **Settings > Git Sync** and [set up the node](docs/using-git-sync.md#set-up-a-node).
 
@@ -57,13 +57,15 @@ Users drive this direction. When someone saves or removes a channel or a code te
 
 When ready, the user clicks **Commit to Git** in the admin console. All their pending changes go into one commit on their own feature branch, `gitsync/{username}/{date}` by default. The plugin then pushes the branch to the remote, such as GitHub, Azure DevOps, GitLab or Bitbucket.
 
-**Snapshot to Git** is a full export. It writes every channel, code template, global script and channel group, plus the names of the configuration map keys, to a separate `gitsync/fullsync/{date}` branch.
+**Snapshot to Git** is a full export. It writes every channel, code template, global script and channel group, plus the keys and comments of the configuration map but never the values, to a separate `gitsync/fullsync/{date}` branch.
 
 ### Direction B: Git to OIE
 
 Pipelines drive this direction through a REST endpoint, and users can run the same import from the admin console. The plugin compares Git with the last commit it promoted and imports only what changed.
 
-The import covers every artefact type and keeps the target's own settings, as the [reference](docs/reference.md#how-each-artefact-type-imports) describes. A channel that someone disabled on production stays disabled after a promotion. The console always shows a preview before it applies anything.
+The import covers every artefact type. It keeps each channel's enabled state, pruning settings and tags, and existing configuration map values. The [reference](docs/reference.md#how-each-artefact-type-imports) says what it replaces or deletes.
+
+A channel that someone disabled on production stays disabled after a promotion. The console always shows a preview before it applies anything.
 
 An import never adds to the pending changes, which prevents circular commits.
 

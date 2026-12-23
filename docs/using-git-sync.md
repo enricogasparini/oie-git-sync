@@ -11,7 +11,10 @@ This guide covers the work you do in the admin console of the Open Integration E
 |---|---|
 | Connect an OIE server to Git | [Set up a node](#set-up-a-node) |
 | Send your channel edits to Git | [Commit your changes](#commit-your-changes) |
+| Capture everything in OIE | [Export everything](#export-everything) |
 | Bring approved changes into this server | [Import from Git](#import-from-git) |
+| Keep a channel out of Git | [Exclude channels from Git](#exclude-channels-from-git) |
+| Audit edits on production | [Track manual edits on production](#track-manual-edits-on-production) |
 | Rebuild a server or its clone | [Recover a node](#recover-a-node) |
 | Understand an error | [Fix a problem](#fix-a-problem) |
 
@@ -63,14 +66,16 @@ The commit author is the OIE user's first name, last name and email. A user with
 
 ## Export everything
 
-Click **Snapshot to Git** to fill an empty Git repository, or to capture the current state of OIE. The export goes to `gitsync/fullsync/{date}`. It also removes from that branch any channel, library, group or script that OIE no longer has.
+Click **Snapshot to Git** to fill a new Git repository, or to capture the current state of OIE. The base branch must already have a commit, such as one that adds a README. The export goes to `gitsync/fullsync/{date}`.
+
+A snapshot also removes from that branch any channel, library, group or script that OIE no longer has.
 
 ## Import from Git
 
 1. Click **Import from Git**. The plugin fetches the base branch and lists what would change.
 2. Review the preview. `REMOVE` means that Git no longer has the artefact, so the import deletes it from this node.
 3. Tick **Deploy channels after import** if you want the plugin to deploy them.
-4. Click **Apply**. The import overwrites any local edits to the listed channels.
+4. Click **Apply**. The import overwrites any local edits to the listed items.
 5. Set a value for any new configuration map keys, which arrive empty.
 
 ## Exclude channels from Git
@@ -91,7 +96,9 @@ The plugin reads the file when it starts, so save the settings or restart OIE af
 
 ## Track manual edits on production
 
-Set `driftBranchPattern`, such as `prod-drift/{date}`, to audit edits made directly on a production node. **Commit to Git** then sends changes to that branch instead of the user's feature branch. The setting is off when empty, and [the panel does not show it](reference.md#properties-the-panel-does-not-show).
+Set `driftBranchPattern`, such as `prod-drift/{date}`, to audit edits made directly on a production node. **Commit to Git** then sends changes to that branch instead of the user's feature branch. The setting is off when empty.
+
+Set it [through the properties API](reference.md#properties-the-panel-does-not-show), because the panel does not show it. **Saving the settings panel clears it**, and production edits then go to user feature branches without warning. Set it again after each save.
 
 The node role must be `BOTH` or `CONTRIBUTOR`, because a `RECEIVER` node records no edits. If you turn push off, a second commit to the same branch replaces the first.
 
@@ -109,8 +116,8 @@ The node role must be `BOTH` or `CONTRIBUTOR`, because a `RECEIVER` node records
 | What you see | Cause and fix |
 |---|---|
 | State is `Enabled (repo not initialised)` | The clone failed, or the existing one did not open, when the plugin started. Check the server log, remote URL and credentials, then save the settings again |
-| `Base branch '...' does not exist locally or on remote` | The remote has no such branch. Create it, or correct **Base Branch** |
-| A commit fails after several push attempts | The plugin keeps your pending changes. Fix the connection or token, then commit again |
+| `Base branch '...' does not exist locally or on remote` | The remote has no such branch. Create it with at least one commit, or correct **Base Branch** |
+| A commit fails after several push attempts | The plugin keeps your pending changes. Fix the connection or token, commit again, then check the remote. If the branch was already on the remote, the second attempt can report success without pushing. A later commit with new changes to the same branch pushes both. Until then, **Reset Local Repo** loses the commit that never reached the remote |
 | A commit succeeds but the remote has no new commit | Push is off, or the remote rejected it. Look for branch protection rules on the remote |
 | An import reports errors | The next import tries the failed artefacts again. Fix the cause and import again |
 | `No changes detected since last promotion` | Git has nothing new. This also appears when only the configuration map template changed |
