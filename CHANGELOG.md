@@ -1,22 +1,27 @@
+---
+type: reference
+audience: Anyone upgrading the plugin, checking what changed before they do
+---
+
 # Changelog
 
-All notable changes to this project will be documented in this file.
+This file records the main changes to this project.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+It follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format,
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [1.0.1] - 2026-06-12
 
 ### Security
-- **Log injection hardening (CodeQL).** REST-supplied values (usernames,
-  branch names, commit messages, author identity) are passed through a new
-  `LogSanitiser.clean()` helper that strips line terminators before being
-  interpolated into log messages, so a crafted value cannot forge extra log
+- **Log injection hardening (CodeQL).** A new `LogSanitiser.clean()` helper
+  processes REST-supplied values (usernames, branch names, commit messages,
+  author identity). It strips line terminators before the plugin
+  puts a value into a log message, so a crafted value cannot forge extra log
   lines.
 
 ### Fixed
 - Malformed numeric plugin properties (`pushRetryCount`, `pushRetryDelayMs`)
-  no longer throw `NumberFormatException` during configuration updates — they
+  no longer throw `NumberFormatException` during configuration updates. They
   fall back to the documented defaults with a warning.
 - Added missing `@Override` annotations on the settings panel's `SwingWorker`
   implementations and removed an unused `runImport` parameter (CodeQL notes).
@@ -26,7 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Initial public release.
 
 ### Added
-- Server extension skeleton implementing `ServicePlugin`, `ChannelPlugin`, and
+- Server extension skeleton for `ServicePlugin`, `ChannelPlugin`, and
   `CodeTemplateServerPlugin`.
 - **Direction A (OIE → Git), batch commit flow.**
   - `PendingChangeTracker` records per-user pending changes to
@@ -56,17 +61,17 @@ Initial public release.
     - Global scripts via `ScriptController.setGlobalScripts` (a script file
       deleted in Git blanks the corresponding script on the target).
     - Configuration map via merge: new keys added with empty values and the
-      template's comments; existing values never overwritten.
+      template's comments, and existing values never overwritten.
   - Pinned promotion: `commitHash` in the request resets the working tree to
     that commit so the imported content matches the pin exactly; an
-    unresolvable pin fails loudly.
+    unresolvable pin stops the promotion with an error.
   - The fetch/detect/apply phases run under the repository lock so a
     concurrent "Commit to Git" cannot leak feature-branch content into a
     promotion.
   - `lastPromotedCommit` only advances when every artefact imported cleanly,
-    so failed artefacts are retried on the next promotion.
-  - With `overwrite=false`, channels skipped because they are locally
-    modified on the target are reported as errors and excluded from deploy.
+    so the next promotion retries failed artefacts.
+  - With `overwrite=false`, the result reports channels skipped because of
+    local modifications on the target as errors, and leaves them out of deploy.
   - Preview-then-apply UX in the admin console with a "Deploy after import"
     checkbox.
   - `SyncGuard` thread-local suppression prevents circular commits during
@@ -118,67 +123,67 @@ Initial public release.
 ### Fixed
 - **Pre-release review fixes (Direction B / promotion):**
   - Promoting a subset of channel groups or code template libraries no
-    longer deletes the unchanged ones on the target — the engine's update
-    methods treat the passed collection as the complete set, so the changed
-    artefacts are now merged with the existing ones first.
-  - Code template bodies are now actually imported: they are passed in the
+    longer deletes the unchanged ones on the target: the engine's update
+    methods treat the passed collection as the complete set, so the plugin now
+    merges the changed artefacts with the existing ones first.
+  - Promotion now actually imports code template bodies: it passes them in the
     `updatedCodeTemplates` parameter, which is the only place the engine
-    persists template content from. Templates deleted in Git are removed on
-    the target.
+    persists template content from. Promotion removes templates deleted in Git
+    on the target.
   - Promotion no longer re-enables disabled channels, resets pruning
-    settings, or strips channel tags — the target's existing metadata is
-    carried onto the imported channel before `updateChannel`.
-  - `lastPromotedCommit` is only persisted when the promotion succeeded in
-    full; previously a partial failure advanced it and the failed artefacts
-    were silently never retried.
+    settings, or strips channel tags. It copies the target's existing metadata
+    onto the imported channel before `updateChannel`.
+  - The plugin persists `lastPromotedCommit` only when the promotion succeeded
+    in full. Previously a partial failure advanced it, and no later promotion
+    retried the failed artefacts or said so.
   - Promotion reads the working tree under the repository lock, closing a
     race where an in-flight "Commit to Git" could check out a feature branch
-    mid-promotion and unreviewed content would be imported.
-  - A `PromotionRequest.commitHash` pin now imports that commit's file
-    content (previously the diff was pinned but the content was read from
-    HEAD).
-  - `updateChannel`'s return value is checked: skipped channels
-    (`overwrite=false` against a locally modified target) are recorded as
-    errors and excluded from deployment instead of being reported as
-    promoted and redeployed with the old configuration.
+    mid-promotion and import unreviewed content.
+  - A `PromotionRequest.commitHash` pin now imports the file content of
+    that commit (previously the pin applied to the diff, but the content came
+    from HEAD).
+  - Promotion checks the return value of `updateChannel`. It records skipped
+    channels (`overwrite=false` against a locally modified target) as errors
+    and leaves them out of deployment. Previously it reported them as promoted
+    and redeployed them with the old configuration.
 - **Pre-release review fixes (Direction A / commit flow):**
   - A channel save landing while "Commit to Git" is in flight is no longer
     silently wiped: the post-commit clear removes only the snapshot of
-    changes that was actually committed.
+    changes in the commit.
   - A failed commit (push exhaustion, I/O error mid-flight) no longer
-    wedges every subsequent commit — the base-branch checkout discards the
+    wedges every subsequent commit, because the base-branch checkout discards the
     stranded dirty working tree first.
   - Channel/library deletions are always recorded as pending DELETEs;
     checking the base-branch working tree missed artefacts committed to a
     not-yet-merged feature branch, and Git resurrected them after merge.
-  - "Snapshot to Git" now mirrors deletions: each synced directory is
-    cleared and re-serialised, and the resulting deletions are staged
-    (JGit's `AddCommand` does not stage deletions on its own).
+  - "Snapshot to Git" now mirrors deletions: it clears and
+    re-serialises each synced directory, and stages the resulting deletions
+    (the JGit `AddCommand` does not stage deletions on its own).
 - **`SyncGuard.runSuppressed` no longer drops outer suppression on
   nested unwind.** A nested call previously cleared the thread-local
-  on exit even when the outer scope had been suppressed, briefly
+  on exit even when suppression applied to the outer scope, briefly
   re-enabling Direction A commits inside Direction B promotion. Both
   paths run on the same Jetty thread so the bug was real but quiet;
   surfaced by the unit tests, fixed in the same commit.
 
 ### Security
-- **Credentials encrypted at rest.** The Git credential password/token is
-  encrypted via OIE's `Encryptor` before being persisted to plugin
+- **Credentials encrypted at rest.** The plugin encrypts the Git credential
+  password/token via OIE's `Encryptor` before persisting it to plugin
   properties. Save is idempotent: re-saving the form without editing the
   password field does not touch the stored value.
 - **No credential round-trip to the client.** The admin console's password
   field is never populated from stored properties; a tooltip explains that
   leaving the field blank preserves the existing value.
-- **Remote URL sanitisation.** HTTPS URLs with embedded userinfo (`user:token@`)
-  are stripped of credentials before being written to log messages.
-- **Path traversal hardening.** Usernames consisting only of dots (`.`,
-  `..`) are neutralised before being used as pending-directory names (a
+- **Remote URL sanitisation.** The plugin strips credentials from HTTPS URLs with
+  embedded userinfo (`user:token@`) before writing them to log messages.
+- **Path traversal hardening.** The plugin neutralises usernames consisting only of
+  dots (`.`, `..`) before using them as pending-directory names (a
   username of `..` previously made `POST /pending/discard` resolve to the
-  repo root and recursively delete the local clone), and the resolved
-  directory is verified to sit inside `.gitsync-pending/`. Artefact IDs are
+  repo root and recursively delete the local clone), and verifies
+  that the resolved directory sits inside `.gitsync-pending/`. Artefact IDs are
   validated against path separators and dot-only segments at every site
-  where they become directory names — save hooks, pending-change commits,
-  and promotion change detection.
+  where they become directory names (save hooks, pending-change commits,
+  and promotion change detection).
 - **Constant-time API key comparison.** The `X-GitSync-API-Key` check uses
   `MessageDigest.isEqual` so response timing cannot leak how much of a
   guessed key matched.

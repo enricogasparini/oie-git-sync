@@ -1,109 +1,74 @@
+---
+type: explanation
+audience: Anyone who runs the plugin and needs to harden a deployment, or who wants to report a vulnerability
+---
+
 # Security Policy
-
-## Supported versions
-
-Security fixes are made on `main` and shipped as new tagged releases. Older
-tags do not receive back-ports.
-
-| Version | Supported          |
-|---------|--------------------|
-| 1.0.x   | :white_check_mark: |
 
 ## Reporting a vulnerability
 
-Please **do not** open a public GitHub issue for security vulnerabilities.
-Instead, report them privately via GitHub's
-[private vulnerability reporting](https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability)
-feature on this repository.
+Please **do not** open a public GitHub issue for security vulnerabilities. Instead, report them privately through the [private vulnerability reporting](https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability) feature on this repository.
 
-We take security issues seriously and will investigate reports on a
-best-effort basis as soon as we're able. After triage we'll coordinate a
-fix and a disclosure timeline with the reporter.
+We take security issues seriously and will investigate reports on a best-effort basis as soon as we're able. After triage we'll coordinate a fix and a disclosure timeline with the reporter.
+
+## Supported versions
+
+We make security fixes on `main` and publish them as new tagged releases. Older tags do not receive back-ports.
+
+| Version | Supported |
+|---|---|
+| 1.0.x | Yes |
 
 ## Deployment hardening
 
-`oie-git-sync` is a bidirectional sync between an Open Integration Engine
-(OIE) server and a Git remote. OIE is commonly used in regulated healthcare
-environments, so operators should treat the plugin, the local repo clone,
-and the remote credential as sensitive components.
+`oie-git-sync` moves configuration between an Open Integration Engine (OIE) server and a Git remote. Regulated healthcare environments often use OIE, so operators should treat the plugin, the local repository clone and the remote credential as sensitive components.
 
 When deploying in production:
 
-- **Least-privilege Git credentials.** Use a scoped Personal Access Token
-  with `repo` write access only on the target repository. Rotate regularly.
-- **HTTPS with tokens, not passwords.** Prefer `HTTPS_TOKEN` authentication.
-  Basic auth with a password is supported for legacy servers only.
-- **Node role hygiene.** Production OIE instances should be configured as
-  `RECEIVER` (or `BOTH` with `pushEnabled=false` if you need audit commits
-  from prod to a drift branch). This prevents manual edits on prod from
-  being pushed to the main trunk branch.
-- **Separate environments.** Use distinct trunk branches or distinct
-  repositories per OIE environment. Do not promote the same commit
-  automatically to multiple environments without a review gate.
-- **Review gates.** Make promotion from Git to prod a manual or
-  pipeline-triggered step that requires a merged, approved PR on the trunk
-  branch. Never auto-promote directly from a feature branch.
-- **Logging.** Treat OIE server logs as sensitive. The plugin sanitises
-  remote URLs before logging (no embedded tokens) but commit messages,
-  channel names, and usernames are still recorded. Use `INFO` or higher in
-  production; `DEBUG` may be noisier.
-- **Local clone permissions.** The local Git clone directory (default
-  `appdata/git-sync-repo`) may contain channel configurations in plain XML.
-  Restrict filesystem access to the OIE service account.
-- **Config map template.** The plugin deliberately never commits
-  configuration map *values* to Git — only keys and comments. Do not work
-  around this; store secrets in a dedicated secret store.
+| Area | What to do |
+|---|---|
+| Git credentials | Use a dedicated service account and a scoped personal access token, with `repo` write access only on the target repository. Rotate it regularly |
+| Authentication type | Prefer `HTTPS_TOKEN`. The plugin supports basic auth with a password for legacy servers only |
+| Node role | Production instances should be `RECEIVER`, or `BOTH` with `pushEnabled=false` if you need audit commits from production to a drift branch. This prevents the plugin from pushing manual production edits to the main trunk branch. Read [the limits of push off](#audit-commits-with-push-off) before you choose `BOTH` |
+| Environments | Use distinct trunk branches or distinct repositories for each OIE environment. Do not promote the same commit automatically to multiple environments without a review gate |
+| Review gates | Make promotion from Git to production a manual or pipeline-triggered step that requires a merged, approved pull request on the trunk branch. Never promote automatically and directly from a feature branch |
+| Permissions | Without an extension that adds role-based access control (RBAC), any logged-in OIE user can promote. See [Permissions](docs/reference.md#permissions) |
+| Logging | Treat OIE server logs as sensitive. The plugin removes embedded tokens from remote URLs before logging, but still records commit messages, channel names and usernames. Use `INFO` or higher in production, because `DEBUG` may be noisier |
+| Local clone | The clone (default `appdata/git-sync-repo`) may contain channel configurations in plain XML. Restrict filesystem access to the OIE service account |
+| Configuration map | The plugin deliberately never commits configuration map *values* to Git. Do not work around this. Store secrets in a dedicated secret store |
+
+### Audit commits with push off
+
+With `pushEnabled=false`, audit commits exist only in the local clone, and two actions lose them:
+
+- A second commit to the same branch replaces the first. A drift pattern that ends in `{date}` gives each day one branch, so only the last commit of the day survives.
+- **Reset Local Repo** deletes the clone and every commit in it.
 
 ## What the plugin already does
 
-- **Credentials encrypted at rest.** The Git credential password/token is
-  encrypted via OIE's `Encryptor` before being persisted to the plugin
-  properties database. Tagged values are not re-encrypted on re-save, and
-  the plaintext is never round-tripped back to the admin console.
-- **URL sanitisation.** Remote URLs with embedded credentials (of the form
-  `https://user:token@host/repo.git`) are stripped of userinfo before being
-  written to log messages.
-- **SyncGuard against circular sync.** Promoting channels from Git to OIE
-  is wrapped in a thread-local suppression flag so the resulting save hooks
-  do not commit the same change back to Git.
-- **Config map values excluded.** Only keys and comments are serialised to
-  `config-map-template.json`. Values (credentials, environment secrets)
-  never reach Git.
-- **Optional API key on the promotion endpoints.** In addition to OIE RBAC
-  (the `Promote` extension permission), an optional `apiKey` plugin property
-  (encrypted at rest) requires callers of `/promote` and `/promote/preview`
-  to present a matching `X-GitSync-API-Key` header; mismatches return 403.
-  Empty means disabled (RBAC alone).
-- **Prod drift detection.** When the `driftBranchPattern` property is set,
-  manual edits on the node are committed to a dedicated drift branch (e.g.
-  `prod-drift/{date}`) instead of a user feature branch, giving an audit
-  trail for out-of-band changes on production.
-- **No force push, no auto-rebase.** The plugin refuses to rewrite history
-  on the remote. Stale branches after a squash-merge workflow are handled
-  by recreating the local feature branch from the current base tip, not by
-  force-pushing.
-- **Dedicated feature branches.** User commits go to `gitsync/{username}/{date}`
-  branches (pattern configurable), not directly to the trunk branch, so a
-  review gate is always in the path from editor to production.
-- **MPL-2.0 licence audit trail.** Every source file carries an SPDX header.
+| Protection | How it works |
+|---|---|
+| Credentials encrypted at rest | The plugin encrypts the Git password or token with OIE's `Encryptor` before saving it to the plugin properties database. Saving again does not re-encrypt a stored value, and the console never receives the plaintext. |
+| Clean URLs in logs | The plugin removes the user and token from remote URLs of the form `https://user:token@host/repo.git` before it logs them |
+| No circular sync | A guard marks the thread that runs an import, so the resulting saves do not commit the same change back to Git |
+| No configuration map values | The plugin writes only keys and comments to `config-map-template.json`. Values (credentials, environment secrets) never reach Git |
+| Optional API key on promotion | Set the `apiKey` property (encrypted at rest) to require a second check. Callers of `/promote` and `/promote/preview` must then send a matching `X-GitSync-API-Key` header as well as passing the OIE permission check, or get a 403. Empty means off. [Saving the settings panel clears it](docs/reference.md#properties-the-panel-does-not-show) |
+| Production drift tracking | When you set `driftBranchPattern`, manual edits on the node go to a dedicated branch such as `prod-drift/{date}` instead of a user feature branch. That gives an audit trail for out-of-band changes on production |
+| No force push and no automatic `git rebase` | The plugin refuses to rewrite history on the remote. After a squash merge, it recreates a stale local feature branch from the current base tip |
+| Dedicated feature branches | User commits go to `gitsync/{username}/{date}` branches (you can change the pattern). They never go directly to the trunk branch while the pattern names another branch, so a review gate stays between editor and production |
+| Licence audit trail | Every Java source file has an SPDX header (a standard licence tag) for MPL-2.0 |
+
+Channel XML may contain encrypted values, because OIE encrypts sensitive connector properties. The plugin commits these as they are, since the encryption key is specific to the server.
 
 ## JAR signing
 
-Release ZIPs contain plain (unsigned) JARs. OIE's admin console is launched
-via OpenWebStart with `<all-permissions/>`, which requires every JAR on the
-console classpath to be signed — for this plugin that is `gitsync-shared.jar`
-and `gitsync-client.jar`. Against a signed OIE release, sign those two JARs
-with your organisation's code-signing certificate (or a key your OpenWebStart
-deployments trust) before installing. Contributors testing against a
-self-built OIE can use the automated dev-keystore flow in
-`scripts/dev-setup.sh` — see `docs/local-testing.md`; that flow is for local
-development only and must not be used in production.
+Release ZIPs contain plain (unsigned) JARs, the Java packages that make up the plugin. Against a signed OIE release, sign `gitsync-shared.jar` and `gitsync-client.jar` before installing. Use your organisation's code-signing certificate, or a key your OpenWebStart deployments trust.
+
+OpenWebStart launches the OIE admin console with `<all-permissions/>`, which requires a signature on every JAR on the console classpath. For this plugin, that means those two JARs.
+
+Contributors testing against a self-built OIE can use the automated development keystore in `scripts/dev-setup.sh`, which [Local testing](docs/local-testing.md) describes. That flow is for local development only, and you must not use it in production.
 
 ## Known limitations
 
-- **SSH key management.** The `SSH_KEY` credential type uses the system's
-  default SSH identity or an agent. There is no in-plugin key storage.
-- **SSH host key verification.** SSH transport (JGit + JSch) verifies host
-  keys against the OIE service account's `~/.ssh/known_hosts`. Pre-populate
-  the remote's host key there before first use; do not disable host key
-  checking.
+- The `SSH_KEY` type uses the default SSH key files of the OIE service account. The plugin has no key storage of its own, and does not add support for an SSH agent.
+- SSH transport (JGit with JSch) verifies host keys against `~/.ssh/known_hosts` for the OIE service account. Add the remote's host key there before first use. Do not disable host key checking.

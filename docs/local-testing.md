@@ -1,18 +1,17 @@
+---
+type: explanation
+audience: Contributors changing the plugin source, who want to test the server hooks and settings panel against a local OIE
+---
+
 # Local testing against a self-built OIE
 
-**Audience:** contributors who are hacking on the gitsync plugin source and
-want to test the server-side hooks and the Swing settings panel against a
-locally running OIE instance through OpenWebStart.
+The scripts in this repository get a freshly built plugin running in a local Open Integration Engine (OIE) container, with a working admin console. This page explains why they do what they do. The [script reference](../scripts/README.md) lists every step, file and option.
 
-**Not for:** end users installing gitsync into an already-running production
-OIE. That path is plain: download the release ZIP, unzip into
-`$OIE_HOME/extensions/`, restart. None of the workarounds on this page apply.
+None of this applies to a production OIE. To install there, download the release ZIP and follow the [installation steps](../README.md#installation).
 
-This document explains *why* the [`scripts/dev-setup.sh`](../scripts/dev-setup.sh)
-and [`scripts/dev-deploy.sh`](../scripts/dev-deploy.sh) scripts do what they
-do, so the ugly parts are honest rather than mysterious.
+## The loop
 
-## The desired loop
+Run the setup once on each machine:
 
 ```bash
 # One-time setup (per machine)
@@ -28,64 +27,43 @@ javaws https://localhost:8443/webstart.jnlp
 # -> log in as admin/admin, go to Settings -> Git Sync
 ```
 
-## Why the setup is more than `ant build && docker cp`
+Before you start, [build the engine and fetch the libraries](../CONTRIBUTING.md#building-from-source), and check that you have the [tools the scripts need](../scripts/README.md#what-you-need).
 
-Four independent obstacles sit between a freshly built gitsync JAR and a
-working Swing settings panel. The dev-setup script handles each of them so
-you don't have to debug them individually.
+A deploy takes about 15 to 30 seconds. The script builds and signs the plugin and copies it into the container. It then restarts the container and clears the cache of OpenWebStart, the program that downloads and runs the admin console.
 
-### Obstacle 1: OIE's admin console is delivered via OpenWebStart (JNLP)
+You can skip a step to go faster:
 
-When you open the admin console, it runs as a desktop Swing app delivered
-over JNLP. OpenWebStart fetches `https://your-oie/webstart.jnlp`, then
-downloads every JAR the JNLP references into a local cache, then launches a
-JVM with those JARs on the classpath and `com.mirth.connect.client.ui.Mirth`
-as the entry point.
+- For **server-side** changes only, set `NO_CACHE_PURGE=1`. The container must still have signed base JARs from an earlier `dev-setup.sh` run.
+- For **client-side** changes only, set `NO_RESTART=1`, because the container does not need to restart.
 
-OIE's JNLP declares `<all-permissions/>`. That means the app is asking for
-unrestricted JVM access — file system, network, reflection, everything. The
-Java Web Start security model says that any application asking for
-`all-permissions` **must** have every one of its JARs signed by a certificate
-that the user trusts.
+## Why the setup is more than a build and a copy
 
-### Obstacle 2: self-built OIE has unsigned JARs
+`dev-setup.sh` handles each obstacle between a freshly built JAR and a working settings panel, so you do not have to debug them one by one.
 
-If you built your OIE from source — which is what you're almost certainly
-doing if you're developing a plugin against it — the OIE build defaults to
-`-DdisableSigning=true` to skip the signing step. That means every JAR in
-`/opt/oie/client-lib/` and `/opt/oie/extensions/*/` is unsigned.
+### Obstacle 1: the admin console needs signed JARs
 
-Trying to open the admin console against a self-built OIE through
-OpenWebStart therefore fails with:
+The OIE admin console is a desktop Swing application that OpenWebStart delivers over JNLP (Java Network Launch Protocol). OpenWebStart fetches `https://your-oie/webstart.jnlp` and downloads every JAR that file names into a local cache. It then starts a JVM with those JARs on the classpath and `com.mirth.connect.client.ui.Mirth` as the entry point.
+
+The OIE file declares `<all-permissions/>`, which asks for unrestricted access to files, network and reflection. The Java Web Start security model says that every JAR in such an application **must** have a signature from a certificate that the user trusts.
+
+### Obstacle 2: a self-built OIE has unsigned JARs
+
+An OIE you build from source defaults to `-DdisableSigning=true`, which skips signing. Every JAR in `/opt/oie/client-lib/` and `/opt/oie/extensions/*/` is then unsigned, and the admin console fails to open:
 
 ```
 Fatal: Application Error: Cannot grant permissions to unsigned jars.
 Application requested security permissions, but jars are not signed.
 ```
 
-**Fix:** `dev-setup.sh` generates a throwaway self-signed dev keystore and
-runs `jarsigner` over every JAR in the container (223-ish of them in a
-typical OIE install). It also imports the dev cert into OpenWebStart's
-`trusted.certs` so OpenWebStart recognises our signature. Only needed once
-per container image — `docker restart` preserves the signatures,
-`docker compose up` from scratch does not.
+To fix this, `dev-setup.sh` generates a throwaway self-signed keystore and runs `jarsigner` over every JAR in the container, about 223 in a typical install. It also imports the certificate into the OpenWebStart `trusted.certs` file, so that OpenWebStart recognises the signature.
 
-You can skip this step entirely (`SKIP_BASE_SIGNING=1`) if you're running
-against an official signed OIE release.
+You need this once for each container. The signatures survive `docker restart`, but not `docker compose up` from scratch. An official signed OIE release does not need it, so you can [skip the step](../scripts/README.md#skip-a-setup-step).
 
-The keystore is gitignored and easy to lose — see
-[If you lose the keystore](#if-you-lose-the-keystore) for the (automatic)
-recovery path.
+### Obstacle 3: Reflections 0.9.10 in OIE 4.5.2 fails on JDK 17 and later
 
-### Obstacle 3: OIE 4.5.2's bundled Reflections 0.9.10 is broken on JDK 17+
+With signing sorted, the console starts, but the login fails even though the server is fine. The dialog says: *"There was an error connecting to the server at the specified address. Please verify the server is up and running."*
 
-Once the signing obstacle is out of the way, OpenWebStart proceeds to start
-the admin console. You see the login dialog. You type `admin / admin`. The
-dialog says: *"There was an error connecting to the server at the specified
-address. Please verify the server is up and running."*
-
-That's a lie. Look at the javaws log (`~/.cache/icedtea-web/log/` or
-`$JAVA_WS_LOG_DIR`) and you see:
+The real error is in the `javaws` log, in `~/.cache/icedtea-web/log/` or `$JAVA_WS_LOG_DIR`:
 
 ```
 java.lang.IllegalStateException: zip file closed
@@ -98,116 +76,37 @@ java.lang.IllegalStateException: zip file closed
     at com.mirth.connect.client.ui.LoginPanel$8.doInBackground(LoginPanel.java:426)
 ```
 
-`Client.<init>` uses
-[Reflections 0.9.10](https://repo1.maven.org/maven2/org/reflections/reflections/0.9.10/)
-(released 2015) to scan for annotation-based JAX-RS providers and servlet
-interfaces at startup. The version of Reflections that OIE bundles has a
-bug in its `ZipDir` iterator: it closes the `ZipFile` handle between
-`iterator()` and `next()`, which blows up on JDK 17+'s stricter JarFile
-validation. The error is thrown on a `SwingWorker` background thread, the
-`SwingWorker` maps any exception out of `Client.<init>` to the generic
-*"error connecting to the server"* dialog, and the login fails every time.
+At startup, `Client.<init>` uses [Reflections 0.9.10](https://repo1.maven.org/maven2/org/reflections/reflections/0.9.10/) (released 2015) to scan for JAX-RS providers and servlet interfaces. That version has a bug in its `ZipDir` iterator: it closes the `ZipFile` handle between `iterator()` and `next()`. The stricter JAR checks in JDK 17 and later then throw the error.
 
-This is an **OIE upstream problem**, not a gitsync problem. It affects any
-plugin, any developer, any admin console on JDK 17+ against OIE 4.5.2.
+The error happens on a `SwingWorker` background thread. The login panel turns any failure there into the generic connection message, so the login fails every time.
 
-**Fix:** `dev-setup.sh` replaces `/opt/oie/client-lib/reflections-0.9.10.jar`
-with the content of Reflections 0.9.12 (same JAR filename so the JNLP
-reference still resolves), re-signs it with the dev cert, and pushes it back
-into the container. 0.9.12 is API-compatible with 0.9.10 and has the
-`ZipDir` bug fixed.
+This is an **OIE upstream problem**, and the plugin does not cause it. It affects any plugin, any developer and any admin console on JDK 17 or later against OIE 4.5.2.
 
-**Upstream tracking:** this should be reported to the OIE project as a
-JDK 17+ compatibility bug and the Reflections dependency bumped. Once that
-ships in an OIE release, the `patch-reflections` step becomes a no-op and
-can be deleted from `dev-setup.sh`.
+To fix it, `dev-setup.sh` puts the content of Reflections 0.9.12, which has the same API without the `ZipDir` bug, into `/opt/oie/client-lib/reflections-0.9.10.jar`. The filename stays the same so that the JNLP reference still resolves. The script signs the file with the development certificate, then pushes it into the container.
+
+Someone should report this to the OIE project as a JDK 17 compatibility bug that needs a newer Reflections version. Once a fix reaches an OIE release, nobody needs the `patch-reflections` step, and you can delete it from `dev-setup.sh`.
 
 ### Obstacle 4: OpenWebStart picks JDK 21 by default
 
-OpenWebStart ships with a JVM manager that downloads and caches JREs on
-demand. The first time you run it, it installs Adoptium 21 into
-`~/.cache/icedtea-web/jvm-cache/`. When it sees OIE's JNLP declare
-`<j2se version="1.9+"/>`, it matches that against "newest available JRE ≥ 9"
-and picks the Adoptium 21 it just installed.
+On its first run, OpenWebStart downloads Adoptium 21 into `~/.cache/icedtea-web/jvm-cache/`. The OIE JNLP file declares `<j2se version="1.9+"/>`, which matches the newest Java it knows about, so it picks 21.
 
-Even after the Reflections 0.9.10 → 0.9.12 patch, JDK 21 still trips related
-issues elsewhere in OIE's class-scanning code paths — some parts of the
-older client-lib assume JDK 17 semantics for `ClassLoader.getResource()`,
-module access, and reflective invocations on `java.awt.Component`.
+JDK 21 still causes related failures in OIE class scanning, even with Reflections 0.9.12. Some of the older client libraries assume JDK 17 behaviour for `ClassLoader.getResource()`, module access and reflective calls on `java.awt.Component`.
 
-**Fix:** `dev-setup.sh` edits `~/.cache/icedtea-web/jvm-cache/cache.json`
-to mark a locally installed Zulu 17 JDK as the only active runtime.
-OpenWebStart then happily uses that for all subsequent launches. Get a
-Zulu 17 JDK via SDKMAN (`sdk install java 17.0.18.fx-zulu`) or your
-distro's packages.
-
-## After setup: the daily loop
-
-Once `dev-setup.sh` has run, every further iteration is just:
-
-```bash
-./scripts/dev-deploy.sh
-javaws https://localhost:8443/webstart.jnlp
-```
-
-which takes ~15–30 seconds: ant build, sign plugin JARs, push into
-container, restart container, purge OpenWebStart cache, print the relaunch
-command. None of the obstacle-3 / obstacle-4 workarounds are re-run since
-they're already in place.
-
-If you're iterating on **server-side** code only and the container is still
-running signed base JARs from a previous `dev-setup.sh` run, you don't need
-the cache purge step — set `NO_CACHE_PURGE=1`. If you're iterating on
-**client-side** code only, the container doesn't need to restart — set
-`NO_RESTART=1`.
+To fix it, `dev-setup.sh` writes `~/.cache/icedtea-web/jvm-cache/cache.json` with a local Zulu 17 JDK as the only active runtime. Get one through SDKMAN (`sdk install java 17.0.18.fx-zulu`) or your distribution's packages.
 
 ## Debugging a broken deploy
 
-The most common failure modes after a `dev-deploy.sh` run:
-
-- **`NoClassDefFoundError` for something in the gitsync package.** You've
-  added a new class that's referenced by both the server JAR and the client
-  JAR. Edit `build.xml` so the class lands in `gitsync-shared.jar`, not just
-  the server JAR. OpenWebStart only ships the SHARED and CLIENT libraries to
-  the admin console — the SERVER library is never on its classpath.
-- **Admin console opens but the Settings → Git Sync tab shows a stacktrace.**
-  Same root cause most of the time — look at the `Caused by:` chain for the
-  missing class and check which JAR you packaged it into.
-- **`Cannot grant permissions to unsigned jars`.** You probably made an
-  unsigned release ZIP by running `ant clean build` directly instead of
-  `dev-deploy.sh`. Run `dev-deploy.sh`, which re-signs.
-- **`error connecting to the server` on login.** Look at the javaws log —
-  if it's `zip file closed` again, the Reflections patch didn't stick. Most
-  likely you recreated the container and lost the in-container changes. Run
-  `dev-setup.sh` again (it's idempotent).
-- **`Cannot grant permissions` / signature error after regenerating the
-  keystore.** The base JARs and the plugin JARs are signed by different certs
-  (mixed-signature classpath). Run `FORCE_RESIGN=1 ./scripts/dev-setup.sh` to
-  re-sign every base JAR and refresh the trusted cert with the current key,
-  then `./scripts/dev-deploy.sh`. See
-  [If you lose the keystore](#if-you-lose-the-keystore).
+| What you see | Cause and fix |
+|---|---|
+| `NoClassDefFoundError` for a class in the plugin | You added a class that both the server and the console use. Edit `build.xml` so that it goes into `gitsync-shared.jar`. OpenWebStart sends only the SHARED and CLIENT libraries to the console, and never the SERVER library |
+| The console opens, but **Settings > Git Sync** shows a stack trace | Usually the same cause. Find the missing class in the `Caused by:` chain and check which JAR has it |
+| `Cannot grant permissions to unsigned jars` | You probably ran `ant clean build` directly, which leaves the JARs unsigned. Run `dev-deploy.sh`, which signs them |
+| `error connecting to the server` on login | Look at the `javaws` log. If it says `zip file closed`, the Reflections fix is gone, most likely because you recreated the container. Run `dev-setup.sh` again, which is safe to repeat |
+| `Cannot grant permissions` or a signature error after you regenerate the keystore | Different certificates signed the base JARs and the plugin JARs. Run `FORCE_RESIGN=1 ./scripts/dev-setup.sh`, then `./scripts/dev-deploy.sh` |
 
 ## If you lose the keystore
 
-`scripts/dev-keystore.jks` is **gitignored** (so your signing key and password
-never reach Git), which means a fresh clone, a clean checkout, or a tidy-up
-deletes it with no warning. Back it up if you want to keep the same signing
-identity. Losing it is recoverable, but there is a subtlety worth understanding.
-
-Re-running `dev-setup.sh` regenerates a self-signed keystore. It reuses the
-same alias (`gitsync-dev`) but the new keystore holds a **different
-certificate**. OpenWebStart grants all-permissions only when every JAR on the
-admin console classpath is signed by a **trusted** cert, so after a regenerate
-you must end up with the base OIE JARs, the gitsync plugin JARs, and the
-OpenWebStart trust store all referring to the *new* cert. If the base JARs stay
-signed by the old (now-lost) cert while the plugin JARs get the new one, the
-admin console launch fails with a signature/permission error.
-
-`dev-setup.sh` handles this for you: the base-signing and trust-import steps
-compare by certificate **SHA-256 fingerprint**, not by alias name. A
-regenerated keystore therefore fails the fingerprint match and the script
-re-signs every base JAR and replaces the stale trust-store entry automatically.
-You just re-run it:
+Run both scripts again, and they recover for you:
 
 ```bash
 ./scripts/dev-setup.sh        # regenerates keystore, re-signs base JARs,
@@ -215,21 +114,17 @@ You just re-run it:
 ./scripts/dev-deploy.sh       # rebuild + sign + deploy the plugin with the new key
 ```
 
-`FORCE_RESIGN=1 ./scripts/dev-setup.sh` forces the re-sign and trust refresh
-even when the fingerprints already match — useful if you suspect a partially
-signed container or want to rotate the key deliberately. Re-signing every base
-JAR across the containers takes a couple of minutes.
+Git ignores `scripts/dev-keystore.jks`, so your signing key and password never reach Git. It also means a fresh clone, a clean checkout or a tidy-up removes it with no warning. Back it up if you want to keep the same signing identity.
 
-> Why this matters: an earlier version skipped a container whenever its JARs
-> already carried the `gitsync-dev` **alias**, regardless of which cert was
-> behind it. After a keystore loss that left the base JARs on the old cert and
-> the plugin JARs on the new one — a mixed-signature classpath OpenWebStart
-> quietly refuses. Keying the skip on the fingerprint fixes it.
+A new keystore reuses the alias `gitsync-dev` but holds a **different certificate**. OpenWebStart grants all permissions only when a **trusted** certificate signed every JAR on the console classpath. The base JARs, the plugin JARs and the trust store must all match the new certificate, or the console launch fails.
+
+The script checks the certificate's **SHA-256 fingerprint**, so it notices the change. It then signs every base JAR again and replaces the old trust store entry. An earlier version checked only the alias, so it skipped containers that still had the old certificate.
+
+To force this when the fingerprints already match, run `FORCE_RESIGN=1 ./scripts/dev-setup.sh`. Use it if you suspect a partly signed container, or want to change the key on purpose. Signing every base JAR again across the containers takes a couple of minutes.
 
 ## Reverting all of this
 
-Everything the scripts touch is scoped to your user account and to the dev
-containers. Nothing is system-wide, nothing needs sudo.
+The scripts change only your user account and the development containers. Nothing is system-wide and nothing needs `sudo`.
 
 ```bash
 # Keystore + config
@@ -242,3 +137,5 @@ rm -rf ~/.cache/icedtea-web/cache ~/.cache/icedtea-web/jvm-cache/cache.json
 # Container-side changes disappear on container recreation:
 docker compose down && docker compose up -d
 ```
+
+A plain restart keeps the container changes. Recreating the container gives you a fresh, unsigned OIE install.
