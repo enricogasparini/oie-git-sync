@@ -21,6 +21,11 @@ import java.util.List;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.api.errors.GitAPIException;
 import org.eclipse.jgit.api.errors.TransportException;
+import org.eclipse.jgit.lib.ObjectId;
+import org.eclipse.jgit.lib.Repository;
+import org.eclipse.jgit.lib.StoredConfig;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -638,6 +643,258 @@ class GitRepoManagerTest {
                 }
             } finally {
                 mgr.close();
+            }
+        }
+    }
+
+    @Nested
+    @DisplayName("commitToBranch() keeps commits the remote does not have")
+    class UnpushedCommitTests {
+
+        private static final String BRANCH = "gitsync/alice/2026-01-01";
+
+        @TempDir
+        Path bareRepo;
+        @TempDir
+        Path workingRepo;
+
+        private GitRepoManager mgr;
+
+        @BeforeEach
+        void openClone() throws Exception {
+            mgr = new GitRepoManager(workingRepo);
+            mgr.setBranch("main");
+            mgr.setPushRetryCount(2);
+            mgr.setPushRetryDelayMs(0);
+            mgr.init(seedBareRemote(bareRepo));
+        }
+
+        @AfterEach
+        void closeClone() {
+            mgr.close();
+        }
+
+        private String commitFile(String name) throws Exception {
+            return mgr.commitToBranch(BRANCH, writes(name, name), List.of(name), null, "Add " + name);
+        }
+
+        private GitRepoManager.FileOperationCallback writes(String name, String content) {
+            return root -> Files.writeString(root.resolve(name), content, StandardCharsets.UTF_8);
+        }
+
+        /** Points pushes at a path that does not exist, or back at the remote. Fetches still work. */
+        private void breakPush(boolean broken) throws Exception {
+            try (Git git = Git.open(workingRepo.toFile())) {
+                StoredConfig config = git.getRepository().getConfig();
+                if (broken) {
+                    config.setString("remote", "origin", "pushurl",
+                            bareRepo.resolve("missing").toUri().toString());
+                } else {
+                    config.unset("remote", "origin", "pushurl");
+                }
+                config.save();
+            }
+            // Reopen so the manager reads the changed config.
+            mgr.close();
+            mgr.init(bareRepo.toUri().toString());
+        }
+
+        private String remoteTip(String branchName) throws Exception {
+            try (Git bare = Git.open(bareRepo.toFile())) {
+                ObjectId tip = bare.getRepository().resolve("refs/heads/" + branchName);
+                return tip == null ? null : tip.getName();
+            }
+        }
+
+        private boolean remoteBranchHasFile(String branchName, String file) throws Exception {
+            try (Git bare = Git.open(bareRepo.toFile())) {
+                return bare.getRepository().resolve("refs/heads/" + branchName + ":" + file) != null;
+            }
+        }
+
+        /** Commits a file to a branch from a separate clone and pushes it. */
+        private void pushFromAnotherClone(String branchName, String name, String content)
+                throws IOException {
+            Path work = Files.createTempDirectory("other-");
+            try (Git other = Git.cloneRepository().setURI(bareRepo.toUri().toString())
+                    .setDirectory(work.toFile()).setBranch(branchName).call()) {
+                Files.writeString(work.resolve(name), content, StandardCharsets.UTF_8);
+                other.add().addFilepattern(name).call();
+                other.commit().setMessage("other " + name).setAuthor("o", "o@o").call();
+                other.push().setRemote("origin").add(branchName).call();
+            } catch (GitAPIException e) {
+                throw new IOException(e);
+            } finally {
+                FileUtils.deleteRecursivelyQuietly(work);
+            }
+        }
+
+        private void deleteRemoteBranch() throws Exception {
+            try (Git bare = Git.open(bareRepo.toFile())) {
+                bare.branchDelete().setBranchNames(BRANCH).setForce(true).call();
+            }
+        }
+
+        @Test
+        void retryAfterAFailedPushPushesTheCommitWhenTheBranchIsOnTheRemote() throws Exception {
+            commitFile("first.txt");
+            breakPush(true);
+            assertThrows(GitAPIException.class, () -> commitFile("second.txt"));
+            assertFalse(remoteBranchHasFile(BRANCH, "second.txt"));
+
+            breakPush(false);
+            String hash = commitFile("second.txt");
+
+            assertNotNull(hash, "The retry pushed a commit, so it must report its hash");
+            assertEquals(hash, remoteTip(BRANCH));
+            assertTrue(remoteBranchHasFile(BRANCH, "second.txt"));
+            assertEquals("main", mgr.getCurrentBranch());
+        }
+
+        @Test
+        void retryKeepsFailingWhileThePushStillFails() throws Exception {
+            commitFile("first.txt");
+            breakPush(true);
+            assertThrows(GitAPIException.class, () -> commitFile("second.txt"));
+            assertThrows(GitAPIException.class, () -> commitFile("second.txt"),
+                    "A retry that cannot push must not report success");
+        }
+
+        @Test
+        void retryAfterAFailedFirstPushPushesTheNewBranch() throws Exception {
+            breakPush(true);
+            assertThrows(GitAPIException.class, () -> commitFile("first.txt"));
+            assertNull(remoteTip(BRANCH));
+
+            breakPush(false);
+            assertEquals(commitFile("first.txt"), remoteTip(BRANCH));
+            assertTrue(remoteBranchHasFile(BRANCH, "first.txt"));
+        }
+
+        @Test
+        void unchangedCommitReturnsNullWhenTheRemoteHasEverything() throws Exception {
+            commitFile("first.txt");
+            String tip = remoteTip(BRANCH);
+            assertNull(commitFile("first.txt"));
+            assertEquals(tip, remoteTip(BRANCH));
+        }
+
+        @Test
+        void rejectedPushThrowsAndTheRetryDeliversBothSides() throws Exception {
+            commitFile("first.txt");
+
+            // Someone else pushes to the same branch after our fetch, so the remote rejects our push.
+            assertThrows(GitAPIException.class, () -> mgr.commitToBranch(
+                    BRANCH,
+                    root -> {
+                        pushFromAnotherClone(BRANCH, "theirs.txt", "theirs");
+                        writes("ours.txt", "ours").apply(root);
+                    },
+                    List.of("ours.txt"), null, "Add ours"));
+            assertFalse(remoteBranchHasFile(BRANCH, "ours.txt"));
+
+            String hash = mgr.commitToBranch(
+                    BRANCH, writes("ours.txt", "ours"), List.of("ours.txt"), null, "Add ours");
+
+            assertEquals(hash, remoteTip(BRANCH));
+            assertTrue(remoteBranchHasFile(BRANCH, "ours.txt"));
+            assertTrue(remoteBranchHasFile(BRANCH, "theirs.txt"));
+        }
+
+        @Test
+        void conflictingRemoteChangeFailsAndLeavesBothSidesAlone() throws Exception {
+            commitFile("shared.txt");
+            assertThrows(GitAPIException.class, () -> mgr.commitToBranch(
+                    BRANCH,
+                    root -> {
+                        pushFromAnotherClone(BRANCH, "shared.txt", "theirs");
+                        writes("shared.txt", "ours").apply(root);
+                    },
+                    List.of("shared.txt"), null, "Change shared"));
+            String theirs = remoteTip(BRANCH);
+
+            IOException ex = assertThrows(IOException.class, () -> mgr.commitToBranch(
+                    BRANCH, writes("shared.txt", "ours"), List.of("shared.txt"), null, "Again"));
+
+            assertTrue(ex.getMessage().contains(BRANCH));
+            assertEquals(theirs, remoteTip(BRANCH));
+            assertEquals("main", mgr.getCurrentBranch());
+            // Other branches still work.
+            assertNotNull(mgr.commitToBranch("gitsync/bob/2026-01-01",
+                    writes("bob.txt", "bob"), List.of("bob.txt"), null, "Bob"));
+        }
+
+        @Test
+        void secondCommitWithPushOffKeepsTheFirst() throws Exception {
+            mgr.setPushEnabled(false);
+            String first = commitFile("first.txt");
+            commitFile("second.txt");
+
+            assertNull(remoteTip(BRANCH), "Push is off");
+            try (Git git = Git.open(workingRepo.toFile())) {
+                Repository repo = git.getRepository();
+                assertNotNull(repo.resolve("refs/heads/" + BRANCH + ":first.txt"));
+                assertNotNull(repo.resolve("refs/heads/" + BRANCH + ":second.txt"));
+                assertEquals(first, repo.resolve("refs/heads/" + BRANCH + "~1").getName());
+            }
+
+            // Turning push on delivers the commits made while it was off.
+            mgr.setPushEnabled(true);
+            assertEquals(commitFile("second.txt"), remoteTip(BRANCH));
+            assertTrue(remoteBranchHasFile(BRANCH, "first.txt"));
+        }
+
+        @Test
+        void squashMergedAndDeletedBranchIsRecreatedFromTheBase() throws Exception {
+            String old = commitFile("first.txt");
+            pushFromAnotherClone("main", "first.txt", "first.txt");
+            deleteRemoteBranch();
+            // Another operation, such as a promotion, may be the one that prunes the branch.
+            mgr.fetch();
+            String base = remoteTip("main");
+
+            String hash = commitFile("second.txt");
+
+            assertEquals(hash, remoteTip(BRANCH));
+            try (Git bare = Git.open(bareRepo.toFile())) {
+                assertEquals(base,
+                        bare.getRepository().resolve("refs/heads/" + BRANCH + "~1").getName(),
+                        "The new branch must start at the base tip, without the old commit");
+            }
+            try (Git git = Git.open(workingRepo.toFile())) {
+                assertTrue(git.getRepository().getRefDatabase().getRefs().stream()
+                                .anyMatch(ref -> ref.getObjectId() != null
+                                        && ref.getObjectId().getName().equals(old)),
+                        "The old commit must stay reachable in the local clone");
+            }
+        }
+
+        @Test
+        void unpushedCommitsSurviveWhenTheRemoteBranchIsDeleted() throws Exception {
+            commitFile("first.txt");
+            breakPush(true);
+            assertThrows(GitAPIException.class, () -> commitFile("second.txt"));
+            deleteRemoteBranch();
+
+            breakPush(false);
+            assertEquals(commitFile("third.txt"), remoteTip(BRANCH));
+            assertTrue(remoteBranchHasFile(BRANCH, "second.txt"));
+        }
+
+        @Test
+        void changingTheRemoteDoesNotDiscardCommitsTheNewRemoteLacks(@TempDir Path newRemote)
+                throws Exception {
+            commitFile("first.txt");
+            String newUrl = seedBareRemote(newRemote);
+            mgr.close();
+            mgr.init(newUrl);
+
+            String hash = commitFile("second.txt");
+
+            try (Git bare = Git.open(newRemote.toFile())) {
+                Repository repo = bare.getRepository();
+                assertEquals(hash, repo.resolve("refs/heads/" + BRANCH).getName());
+                assertNotNull(repo.resolve("refs/heads/" + BRANCH + ":first.txt"));
             }
         }
     }

@@ -99,9 +99,16 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     return instance;
   }
 
+  /** Returns true if an API key is stored for the promotion endpoint, readable or not. */
+  public boolean isApiKeyConfigured() {
+    return currentProperties != null
+        && !currentProperties.getProperty(GitSyncProperties.API_KEY, "").isEmpty();
+  }
+
   /**
-   * Returns the decrypted API key for the promotion endpoint, or empty string if not configured.
-   * Called by {@link GitSyncServlet} to validate the X-GitSync-API-Key header.
+   * Returns the decrypted API key for the promotion endpoint, or empty string if not configured or
+   * not decryptable. Called by {@link GitSyncServlet} to validate the X-GitSync-API-Key header,
+   * after {@link #isApiKeyConfigured()} has told those two cases apart.
    */
   public String getApiKey() {
     if (currentProperties == null) {
@@ -736,7 +743,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
    *
    * @param username the user whose pending changes to commit
    * @param customMessage optional commit message (null/empty = auto-generate)
-   * @return the commit hash, or null if there was nothing to commit
+   * @return the hash of the commit made or pushed, or null if there was nothing to commit or push
    */
   public String commitPending(String username, String customMessage) throws Exception {
     if (!enabled) {

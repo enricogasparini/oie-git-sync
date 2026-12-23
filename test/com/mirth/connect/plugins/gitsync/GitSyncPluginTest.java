@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -23,14 +24,17 @@ import com.mirth.connect.model.Connector;
 import com.mirth.connect.model.ExtensionPermission;
 import com.mirth.connect.model.ServerEventContext;
 import com.mirth.connect.plugins.gitsync.model.GitSyncStatus;
+import com.mirth.connect.plugins.gitsync.model.PendingChange;
 import com.mirth.connect.plugins.gitsync.model.PendingChangeList;
 import com.mirth.connect.server.controllers.ConfigurationController;
+import com.mirth.connect.server.controllers.ControllerFactory;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Properties;
 
+import org.eclipse.jgit.api.Git;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -455,6 +459,64 @@ class GitSyncPluginTest {
                 assertTrue(plugin.getUsersWithPending().isEmpty());
             } finally {
                 plugin.stop();
+            }
+        }
+    }
+
+    @Nested
+    @DisplayName("commitPending()")
+    class CommitPending {
+
+        @TempDir
+        Path bareRepo;
+
+        @Test
+        void rejectedPushKeepsPendingChangesAndTheRetryDeliversThem() throws Exception {
+            seedRemote();
+            Properties props = baseProperties();
+            props.setProperty(GitSyncProperties.REMOTE_URL, bareRepo.toUri().toString());
+            props.setProperty(GitSyncProperties.COMMIT_BRANCH_PATTERN, "work/{username}");
+            props.setProperty(GitSyncProperties.PUSH_RETRY_COUNT, "1");
+            plugin.init(props);
+            plugin.start();
+            new PendingChangeTracker(repoPath).recordModify(
+                    "alice",
+                    new PendingChange(PendingChange.Type.CHANNEL, "ch-1", "Channel 1",
+                            PendingChange.Action.MODIFY, 1),
+                    userDir -> {
+                        Files.createDirectories(userDir.resolve("channels/ch-1"));
+                        Files.writeString(userDir.resolve("channels/ch-1/channel.xml"), "<one/>");
+                    });
+
+            try (var factory = mockStatic(ControllerFactory.class,
+                            org.mockito.Mockito.RETURNS_DEEP_STUBS);
+                    Git bare = Git.open(bareRepo.toFile())) {
+                // A branch called "work" stops the remote from creating "work/alice".
+                bare.branchCreate().setName("work").call();
+                assertThrows(Exception.class, () -> plugin.commitPending("alice", "Edit"));
+                assertEquals(1, plugin.getPending("alice").size(),
+                        "A rejected push must keep the pending changes");
+
+                bare.branchDelete().setBranchNames("work").setForce(true).call();
+                String hash = plugin.commitPending("alice", "Edit");
+
+                assertEquals(hash,
+                        bare.getRepository().resolve("refs/heads/work/alice").getName());
+                assertTrue(plugin.getPending("alice").isEmpty());
+            }
+        }
+
+        private void seedRemote() throws Exception {
+            Path work = Files.createTempDirectory("seed-");
+            Git.init().setBare(true).setDirectory(bareRepo.toFile()).setInitialBranch("main")
+                    .call().close();
+            try (Git seed = Git.init().setDirectory(work.toFile()).setInitialBranch("main").call()) {
+                Files.writeString(work.resolve("README.md"), "seed");
+                seed.add().addFilepattern("README.md").call();
+                seed.commit().setMessage("seed").setAuthor("seed", "seed@example.com").call();
+                seed.push().setRemote(bareRepo.toUri().toString()).add("main").call();
+            } finally {
+                FileUtils.deleteRecursivelyQuietly(work);
             }
         }
     }
