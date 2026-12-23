@@ -10,6 +10,22 @@ This file records all changes of note to this project.
 It follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format,
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+- The promotion endpoints now refuse requests when an API key is configured but
+  the server cannot decrypt it. The server log gives the reason.
+
+### Fixed
+- Committing again after a failed push now pushes the commits that the remote
+  does not have. If the remote branch has moved on, the plugin merges it first,
+  and reports an error if the two conflict.
+- The plugin now reports a push that the remote rejects as a failure, and keeps
+  the pending changes.
+- Commits that never reached the remote now stay on their local branch,
+  including commits made with push turned off. The plugin still recreates a
+  branch from the base after it was merged and deleted on the remote.
+
 ## [1.0.1] - 2026-06-12
 
 ### Security
