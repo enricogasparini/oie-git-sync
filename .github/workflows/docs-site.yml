@@ -1,0 +1,18 @@
+# Rebuild the documentation site when a page here changes.
+name: docs-site
+
+on:
+  push:
+    branches: [main]
+    paths: ["**.md", "**.png", "**.svg", "**.jpg", "**.jpeg", "**.gif", "**.webp"]
+
+permissions: {}
+
+jobs:
+  rebuild:
+    runs-on: ubuntu-latest
+    steps:
+      - run: gh workflow run build.yml --repo "$DOCS_REPO" --ref main
+        env:
+          DOCS_REPO: ${{ secrets.DOCS_REPO }}
+          GH_TOKEN: ${{ secrets.DOCS_TRIGGER_TOKEN }}
