@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Stream;
 import org.apache.logging.log4j.LogManager;
@@ -174,7 +175,8 @@ public class PendingChangeTracker {
   /**
    * Clears only the given committed changes from a user's pending set. Called after a successful
    * commit with the snapshot of changes that were actually committed — any change recorded while
-   * the (potentially slow) Git operation was in flight is preserved rather than silently wiped.
+   * the (potentially slow) Git operation was in flight is preserved rather than silently wiped,
+   * including a later save of an artefact that was in the snapshot.
    */
   public void clearPending(String username, List<PendingChange> committed) throws IOException {
     lock.lock();
@@ -189,7 +191,9 @@ public class PendingChangeTracker {
                     c ->
                         c.getType() == done.getType()
                             && done.getId().equals(c.getId())
-                            && c.getAction() == done.getAction());
+                            && c.getAction() == done.getAction()
+                            && c.getRevision() == done.getRevision()
+                            && Objects.equals(c.getRecordedAt(), done.getRecordedAt()));
         if (removed && done.getAction() != Action.DELETE) {
           deleteArtefactFiles(userDir, done.getType(), done.getId());
         }

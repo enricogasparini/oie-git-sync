@@ -16,8 +16,6 @@ import org.apache.logging.log4j.Logger;
 import org.eclipse.jgit.api.AddCommand;
 import org.eclipse.jgit.api.CreateBranchCommand;
 import org.eclipse.jgit.api.Git;
-import org.eclipse.jgit.api.MergeCommand;
-import org.eclipse.jgit.api.MergeResult;
 import org.eclipse.jgit.api.ResetCommand;
 import org.eclipse.jgit.api.RmCommand;
 import org.eclipse.jgit.api.Status;
@@ -25,6 +23,7 @@ import org.eclipse.jgit.api.errors.GitAPIException;
 import org.eclipse.jgit.api.errors.RefNotFoundException;
 import org.eclipse.jgit.api.errors.TransportException;
 import org.eclipse.jgit.diff.DiffEntry;
+import org.eclipse.jgit.errors.MissingObjectException;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.ObjectReader;
 import org.eclipse.jgit.lib.Ref;
@@ -35,10 +34,8 @@ import org.eclipse.jgit.revwalk.RevCommit;
 import org.eclipse.jgit.revwalk.RevTree;
 import org.eclipse.jgit.revwalk.RevWalk;
 import org.eclipse.jgit.transport.CredentialsProvider;
-import org.eclipse.jgit.transport.FetchResult;
 import org.eclipse.jgit.transport.PushResult;
 import org.eclipse.jgit.transport.RemoteRefUpdate;
-import org.eclipse.jgit.transport.TrackingRefUpdate;
 import org.eclipse.jgit.transport.URIish;
 import org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider;
 import org.eclipse.jgit.treewalk.CanonicalTreeParser;
@@ -57,10 +54,10 @@ public class GitRepoManager {
   public static final int SHORT_HASH_LEN = 8;
 
   /**
-   * Local-only refs that record the last known tip of each branch deleted on the remote, as {@code
-   * <prefix><branch>/<commit hash>}.
+   * Key in the branch's section of the local Git config. It records the last local tip that the
+   * remote is known to have held, as {@code <commit hash> <remote URL without credentials>}.
    */
-  private static final String DELETED_REFS = "refs/oie-git-sync/deleted/";
+  private static final String PUSHED_KEY = "oieGitSyncPushed";
 
   private final ReentrantLock gitLock = new ReentrantLock(true);
   private final Path repoPath;
@@ -74,6 +71,7 @@ public class GitRepoManager {
   private int pushRetryCount = 3;
   private long pushRetryDelayMs = 2000;
   private CredentialsProvider credentialsProvider;
+  private boolean remoteExpected;
 
   public GitRepoManager(Path repoPath) {
     this.repoPath = repoPath;
@@ -88,6 +86,7 @@ public class GitRepoManager {
     gitLock.lock();
     try {
       File repoDir = repoPath.toFile();
+      remoteExpected = remoteUrl != null && !remoteUrl.isBlank();
 
       if (isGitRepo(repoDir)) {
         logger.info("Opening existing Git repository at {}", repoPath);
@@ -103,6 +102,7 @@ public class GitRepoManager {
         git =
             Git.cloneRepository()
                 .setURI(remoteUrl)
+                .setRemote(remoteName)
                 .setDirectory(repoDir)
                 .setBranch(branch)
                 .setCredentialsProvider(credentialsProvider)
@@ -146,9 +146,9 @@ public class GitRepoManager {
    * Commit with the given message 7. Push to the target feature branch 8. Checkout base branch
    * again (leave local repo in known state)
    *
-   * <p>If the changes are already committed locally but an earlier push failed, the call pushes
-   * those commits. With push enabled and a remote configured, a normal return means the remote has
-   * every commit on the branch.
+   * <p>With push enabled and a remote configured, a normal return means the remote has every commit
+   * on the branch, including any made earlier with push disabled. If the push fails, the call
+   * undoes its own commit and throws, so the caller must keep the changes and try again.
    *
    * @param targetBranch the feature branch to commit to (e.g. "gitsync/admin/2026-04-10")
    * @param fileOperations callback that applies file changes to the main working tree. Called after
@@ -180,119 +180,205 @@ public class GitRepoManager {
       throws GitAPIException, IOException {
     gitLock.lock();
     try {
+      if (pushEnabled && remoteExpected && !hasRemote()) {
+        throw new IOException(
+            "The local clone has no remote called '" + remoteName + "', so nothing can be pushed");
+      }
+      if (!pushEnabled && hasRemote() && targetBranch.equals(branch)) {
+        // Every operation resets the local base branch to the remote one, which would lose the
+        // commit.
+        throw new IOException(
+            "Cannot commit to the base branch '"
+                + branch
+                + "' while push is off. Change the branch pattern or turn push on");
+      }
+
       if (hasRemote()) {
         logger.debug("Fetching from '{}' (with prune)...", remoteName);
         fetchAndPrune();
       }
 
-      // Step 2: checkout base branch and reset to origin/<base>
-      checkoutBaseBranch();
-
-      // Step 3: resolve target branch
-      checkoutOrCreateBranch(targetBranch);
-
-      // Step 4: apply file operations from the pending directory to the main working tree
-      if (fileOperations != null) {
-        fileOperations.apply(repoPath);
-      }
-
-      // Step 5: stage changes
-      if (pathsToRemove != null && !pathsToRemove.isEmpty()) {
-        RmCommand rm = git.rm();
-        for (String path : pathsToRemove) {
-          rm.addFilepattern(path);
-        }
+      String hash;
+      try {
+        hash =
+            commitAndPush(
+                targetBranch,
+                fileOperations,
+                pathsToAdd,
+                pathsToRemove,
+                message,
+                commitAuthorName,
+                commitAuthorEmail);
+      } catch (GitAPIException | IOException | RuntimeException e) {
         try {
-          rm.call();
-        } catch (GitAPIException e) {
-          logger.warn("Failed to rm some paths: {}", e.getMessage());
+          checkoutBaseBranch();
+        } catch (GitAPIException | IOException | RuntimeException restore) {
+          logger.error("Could not return to the base branch after a failed commit", restore);
+          e.addSuppressed(restore);
         }
-      }
-      if (pathsToAdd != null && !pathsToAdd.isEmpty()) {
-        AddCommand add = git.add();
-        for (String path : pathsToAdd) {
-          add.addFilepattern(path);
-        }
-        add.call();
-
-        // JGit's AddCommand stages new and modified files but not deletions. When the callback
-        // removed files under an added prefix (e.g. a full sync re-serialising a directory that
-        // previously contained a since-deleted channel), stage those deletions explicitly so the
-        // commit reflects the removal.
-        Status addStatus = git.status().call();
-        List<String> missingUnderPrefixes = new ArrayList<>();
-        for (String missing : addStatus.getMissing()) {
-          for (String prefix : pathsToAdd) {
-            if (missing.equals(prefix) || missing.startsWith(prefix + "/")) {
-              missingUnderPrefixes.add(missing);
-              break;
-            }
-          }
-        }
-        if (!missingUnderPrefixes.isEmpty()) {
-          RmCommand rmMissing = git.rm();
-          for (String path : missingUnderPrefixes) {
-            rmMissing.addFilepattern(path);
-          }
-          rmMissing.call();
-        }
-      }
-
-      // Check if there's anything to commit
-      Status status = git.status().call();
-      if (status.getChanged().isEmpty()
-          && status.getAdded().isEmpty()
-          && status.getRemoved().isEmpty()
-          && status.getMissing().isEmpty()) {
-        logger.debug("Nothing to commit on branch {}", targetBranch);
-        // An earlier attempt may have committed these changes and then failed to push them.
-        String pushedHash = null;
-        if (pushEnabled && hasRemote() && hasUnpushedCommits(targetBranch)) {
-          pushedHash = getLatestCommitHash();
-          logger.info(
-              "Pushing commits on {} that the remote does not have ({})",
-              LogSanitiser.clean(targetBranch),
-              shortHash(pushedHash));
-          pushBranch(targetBranch);
-        }
-        // Return to base branch before returning
-        checkoutBaseBranch();
-        return pushedHash;
-      }
-
-      // Step 6: commit
-      String effectiveAuthorName =
-          (commitAuthorName != null && !commitAuthorName.isBlank()) ? commitAuthorName : authorName;
-      String effectiveAuthorEmail =
-          (commitAuthorEmail != null && !commitAuthorEmail.isBlank())
-              ? commitAuthorEmail
-              : authorEmail;
-      RevCommit commit =
-          git.commit()
-              .setMessage(message)
-              .setAuthor(effectiveAuthorName, effectiveAuthorEmail)
-              .call();
-      String hash = commit.getName();
-      logger.info(
-          "Committed to {} as {} <{}>: {} ({})",
-          LogSanitiser.clean(targetBranch),
-          LogSanitiser.clean(effectiveAuthorName),
-          LogSanitiser.clean(effectiveAuthorEmail),
-          LogSanitiser.clean(message),
-          shortHash(hash));
-
-      // Step 7: push
-      if (pushEnabled && hasRemote()) {
-        pushBranch(targetBranch);
+        throw e;
       }
 
       // Step 8: return to base branch
       checkoutBaseBranch();
-
       return hash;
     } finally {
       gitLock.unlock();
     }
+  }
+
+  /** Steps 2 to 7 of {@link #commitToBranch}. Leaves the target branch checked out. */
+  private String commitAndPush(
+      String targetBranch,
+      FileOperationCallback fileOperations,
+      List<String> pathsToAdd,
+      List<String> pathsToRemove,
+      String message,
+      String commitAuthorName,
+      String commitAuthorEmail)
+      throws GitAPIException, IOException {
+    // Step 2: checkout base branch and reset to origin/<base>
+    checkoutBaseBranch();
+
+    // Step 3: resolve target branch
+    ObjectId start = checkoutOrCreateBranch(targetBranch);
+
+    // Step 4: apply file operations from the pending directory to the main working tree
+    if (fileOperations != null) {
+      fileOperations.apply(repoPath);
+    }
+
+    // Step 5: stage changes
+    if (pathsToRemove != null && !pathsToRemove.isEmpty()) {
+      RmCommand rm = git.rm();
+      for (String path : pathsToRemove) {
+        rm.addFilepattern(path);
+      }
+      try {
+        rm.call();
+      } catch (GitAPIException e) {
+        logger.warn("Failed to rm some paths: {}", e.getMessage());
+      }
+    }
+    if (pathsToAdd != null && !pathsToAdd.isEmpty()) {
+      AddCommand add = git.add();
+      for (String path : pathsToAdd) {
+        add.addFilepattern(path);
+      }
+      add.call();
+
+      // JGit's AddCommand stages new and modified files but not deletions. When the callback
+      // removed files under an added prefix (e.g. a full sync re-serialising a directory that
+      // previously contained a since-deleted channel), stage those deletions explicitly so the
+      // commit reflects the removal.
+      Status addStatus = git.status().call();
+      List<String> missingUnderPrefixes = new ArrayList<>();
+      for (String missing : addStatus.getMissing()) {
+        for (String prefix : pathsToAdd) {
+          if (missing.equals(prefix) || missing.startsWith(prefix + "/")) {
+            missingUnderPrefixes.add(missing);
+            break;
+          }
+        }
+      }
+      if (!missingUnderPrefixes.isEmpty()) {
+        RmCommand rmMissing = git.rm();
+        for (String path : missingUnderPrefixes) {
+          rmMissing.addFilepattern(path);
+        }
+        rmMissing.call();
+      }
+    }
+
+    // Check if there's anything to commit
+    Status status = git.status().call();
+    if (status.getChanged().isEmpty()
+        && status.getAdded().isEmpty()
+        && status.getRemoved().isEmpty()
+        && status.getMissing().isEmpty()) {
+      logger.debug("Nothing to commit on branch {}", targetBranch);
+      // Commits made while push was off, or by a process that stopped before its push, may still
+      // need to go.
+      if (pushEnabled && hasRemote() && !contains(remoteTip(targetBranch), start)) {
+        logger.info(
+            "Pushing commits on {} that the remote does not have ({})",
+            LogSanitiser.clean(targetBranch),
+            shortHash(start.getName()));
+        pushBranch(targetBranch);
+        return start.getName();
+      }
+      return null;
+    }
+
+    // Step 6: commit
+    String effectiveAuthorName =
+        (commitAuthorName != null && !commitAuthorName.isBlank()) ? commitAuthorName : authorName;
+    String effectiveAuthorEmail =
+        (commitAuthorEmail != null && !commitAuthorEmail.isBlank())
+            ? commitAuthorEmail
+            : authorEmail;
+    RevCommit commit =
+        git.commit()
+            .setMessage(message)
+            .setAuthor(effectiveAuthorName, effectiveAuthorEmail)
+            .call();
+    String hash = commit.getName();
+    logger.info(
+        "Committed to {} as {} <{}>: {} ({})",
+        LogSanitiser.clean(targetBranch),
+        LogSanitiser.clean(effectiveAuthorName),
+        LogSanitiser.clean(effectiveAuthorEmail),
+        LogSanitiser.clean(message),
+        shortHash(hash));
+
+    // Step 7: push
+    if (pushEnabled && hasRemote()) {
+      try {
+        pushBranch(targetBranch);
+      } catch (GitAPIException | RuntimeException e) {
+        undoCommit(targetBranch, commit, start, e);
+        throw e;
+      }
+    }
+    return hash;
+  }
+
+  /**
+   * Puts the checked-out branch back to {@code start} after the push of {@code commit} failed. If
+   * that is not possible, the commit stays on the local branch, where the next commit to the branch
+   * pushes it, and the thrown exception says so.
+   */
+  private void undoCommit(String branchName, ObjectId commit, ObjectId start, Exception pushFailure)
+      throws IOException {
+    Exception cause = null;
+    try {
+      git.reset().setMode(ResetCommand.ResetType.HARD).setRef(start.getName()).call();
+    } catch (GitAPIException | RuntimeException e) {
+      cause = e;
+    }
+    Ref local = git.getRepository().exactRef("refs/heads/" + branchName);
+    if (local != null && start.equals(local.getObjectId())) {
+      if (cause != null) {
+        // The branch is back. Only the files are not, and returning to the base branch resets them.
+        logger.warn("Could not reset the files after a failed push", cause);
+      }
+      return;
+    }
+    IOException failure =
+        new IOException(
+            "The push failed ("
+                + pushFailure.getMessage()
+                + "), and commit "
+                + shortHash(commit.getName())
+                + " could not be undone. It stays on local branch '"
+                + branchName
+                + "', and the next commit to that branch pushes it",
+            pushFailure);
+    if (cause != null) {
+      failure.addSuppressed(cause);
+    }
+    logger.error("Could not undo a commit after a failed push", failure);
+    throw failure;
   }
 
   /**
@@ -305,71 +391,86 @@ public class GitRepoManager {
   }
 
   /**
-   * Fetches from the remote and prunes branches deleted there. Before the last trace of a pruned
-   * branch goes, records its tip under {@link #DELETED_REFS} if a local branch of that name exists.
-   * That record lets {@link #wasPushedThenDeleted} tell a branch deleted on the remote from one
-   * that never got there, and keeps the old commits reachable in the local clone.
+   * Fetches from the remote and prunes branches deleted there. A fetch replaces what the clone
+   * knows about the remote, so first note which local branches the remote has already held in full.
    */
   private void fetchAndPrune() throws GitAPIException, IOException {
-    FetchResult result =
-        git.fetch()
-            .setRemote(remoteName)
-            .setCredentialsProvider(credentialsProvider)
-            .setRemoveDeletedRefs(true)
-            .call();
+    recordPushedBranches();
+    git.fetch()
+        .setRemote(remoteName)
+        .setCredentialsProvider(credentialsProvider)
+        .setRemoveDeletedRefs(true)
+        .call();
+  }
 
+  /** Records the tip of each local branch whose commits are all on its remote-tracking branch. */
+  private void recordPushedBranches() throws IOException {
     Repository repo = git.getRepository();
-    String trackingPrefix = "refs/remotes/" + remoteName + "/";
-    for (TrackingRefUpdate update : result.getTrackingRefUpdates()) {
-      if (!ObjectId.zeroId().equals(update.getNewObjectId())
-          || !update.getLocalName().startsWith(trackingPrefix)) {
+    StoredConfig config = repo.getConfig();
+    boolean changed = false;
+    for (Ref local : repo.getRefDatabase().getRefsByPrefix("refs/heads/")) {
+      String branchName = local.getName().substring("refs/heads/".length());
+      Ref tracking = repo.exactRef("refs/remotes/" + remoteName + "/" + branchName);
+      ObjectId tip = local.getObjectId();
+      if (branchName.equals(branch) || tracking == null || tip.equals(pushedTip(branchName))) {
         continue;
       }
-      String branchName = update.getLocalName().substring(trackingPrefix.length());
-      if (repo.exactRef("refs/heads/" + branchName) != null) {
-        ObjectId tip = update.getOldObjectId();
-        RefUpdate record = repo.updateRef(DELETED_REFS + branchName + "/" + tip.getName());
-        record.setNewObjectId(tip);
-        record.update();
+      try {
+        if (contains(tracking.getObjectId(), tip)) {
+          config.setString("branch", branchName, PUSHED_KEY, tip.getName() + " " + remoteUrl());
+          changed = true;
+        }
+      } catch (IOException e) {
+        // One damaged branch must not stop work on the others.
+        logger.warn("Could not read local branch {}: {}", branchName, e.getMessage());
       }
+    }
+    if (changed) {
+      config.save();
     }
   }
 
-  /**
-   * Returns true if the remote once held every commit up to {@code tip} on this branch, and the
-   * branch was then deleted there.
-   */
-  private boolean wasPushedThenDeleted(String branchName, ObjectId tip) throws IOException {
-    Repository repo = git.getRepository();
-    for (Ref deleted : repo.getRefDatabase().getRefsByPrefix(DELETED_REFS + branchName + "/")) {
-      if (contains(deleted.getObjectId(), tip)) {
-        return true;
-      }
+  /** Returns the last tip of this branch that the current remote is known to have held, or null. */
+  private ObjectId pushedTip(String branchName) {
+    String value = git.getRepository().getConfig().getString("branch", branchName, PUSHED_KEY);
+    if (value == null) {
+      return null;
     }
-    return false;
+    String[] parts = value.split(" ", 2);
+    return parts.length == 2 && parts[1].equals(remoteUrl()) && ObjectId.isId(parts[0])
+        ? ObjectId.fromString(parts[0])
+        : null;
+  }
+
+  private String remoteUrl() {
+    return sanitiseUrl(git.getRepository().getConfig().getString("remote", remoteName, "url"));
+  }
+
+  /**
+   * Returns the tip of the branch on the remote, or of the base branch if the remote has no such
+   * branch. Expects a fetch and {@link #checkoutBaseBranch} to have brought both up to date.
+   */
+  private ObjectId remoteTip(String branchName) throws IOException {
+    Repository repo = git.getRepository();
+    Ref remoteRef = repo.exactRef("refs/remotes/" + remoteName + "/" + branchName);
+    if (remoteRef != null) {
+      return remoteRef.getObjectId();
+    }
+    Ref baseRef = repo.exactRef("refs/heads/" + branch);
+    if (baseRef == null) {
+      throw new IOException("Base branch '" + branch + "' has no commits yet");
+    }
+    return baseRef.getObjectId();
   }
 
   /** Returns true if {@code commit} is {@code tip} or one of its ancestors. */
   private boolean contains(ObjectId tip, ObjectId commit) throws IOException {
+    if (tip.equals(commit)) {
+      return true;
+    }
     try (RevWalk walk = new RevWalk(git.getRepository())) {
       return walk.isMergedInto(walk.parseCommit(commit), walk.parseCommit(tip));
     }
-  }
-
-  /**
-   * Returns true if the local branch has commits that are neither on its remote branch nor in the
-   * base branch. Relies on a fetch having just refreshed the remote-tracking branches.
-   */
-  private boolean hasUnpushedCommits(String branchName) throws IOException {
-    Repository repo = git.getRepository();
-    ObjectId tip = repo.exactRef("refs/heads/" + branchName).getObjectId();
-    for (String pushedBranch : List.of(branchName, branch)) {
-      Ref remoteRef = repo.exactRef("refs/remotes/" + remoteName + "/" + pushedBranch);
-      if (remoteRef != null && contains(remoteRef.getObjectId(), tip)) {
-        return false;
-      }
-    }
-    return true;
   }
 
   private void checkoutBaseBranch() throws GitAPIException, IOException {
@@ -413,88 +514,95 @@ public class GitRepoManager {
     }
   }
 
-  private void checkoutOrCreateBranch(String branchName) throws GitAPIException, IOException {
+  /**
+   * Checks out the target branch at the commit to build on, and returns that commit. Expects the
+   * base branch to be checked out and up to date.
+   */
+  private ObjectId checkoutOrCreateBranch(String branchName) throws GitAPIException, IOException {
     Repository repo = git.getRepository();
+    Ref localRef = repo.exactRef("refs/heads/" + branchName);
+    ObjectId local = localRef == null ? null : localRef.getObjectId();
 
-    // Check if local branch exists
-    Ref localRef = repo.findRef("refs/heads/" + branchName);
-    Ref remoteRef =
-        hasRemote() ? repo.findRef("refs/remotes/" + remoteName + "/" + branchName) : null;
-
-    // We're already on the base branch (just reset to origin/<base> in checkoutBaseBranch).
-    if (localRef != null
-        && remoteRef == null
-        && hasRemote()
-        && (contains(repo.resolve("HEAD"), localRef.getObjectId())
-            || wasPushedThenDeleted(branchName, localRef.getObjectId()))) {
-      // The base branch has every local commit, or the remote had them all and the branch was
-      // deleted there (PR merged + branch deleted). The local branch is stale - delete it and
-      // recreate from the current base. A branch with commits that never reached the remote falls
-      // through to the next case, which keeps it.
-      logger.info(
-          "Local branch {} at {} is stale (remote deleted - typically post-merge). "
-              + "Deleting and recreating from {}/{}.",
-          LogSanitiser.clean(branchName),
-          shortHash(localRef.getObjectId().getName()),
-          remoteName,
-          branch);
-      try {
-        git.branchDelete().setBranchNames(branchName).setForce(true).call();
-      } catch (GitAPIException e) {
-        logger.warn("Failed to delete stale local branch {}: {}", branchName, e.getMessage());
-      }
-      git.checkout().setCreateBranch(true).setName(branchName).call();
-    } else if (localRef != null) {
-      // Local branch exists - check it out
-      git.checkout().setName(branchName).call();
-      // If there's a remote tracking branch, bring in its commits
-      if (remoteRef != null && pushEnabled) {
-        // The remote rejects a push that lacks its latest commits, so when both sides have moved
-        // on, merge rather than only fast-forward.
-        MergeResult merge = git.merge().include(remoteRef).call();
-        if (!merge.getMergeStatus().isSuccessful()) {
-          checkoutBaseBranch();
-          throw new IOException(
-              "Local branch '"
-                  + branchName
-                  + "' has commits that conflict with the same branch on the remote ("
-                  + merge.getMergeStatus()
-                  + "). Merge the remote branch if you need its changes, delete it, then commit"
-                  + " again");
-        }
-      } else if (remoteRef != null) {
-        try {
-          git.merge()
-              .include(remoteRef)
-              .setFastForward(MergeCommand.FastForwardMode.FF_ONLY)
-              .call();
-        } catch (GitAPIException e) {
-          logger.warn(
-              "Fast-forward of {} to {}/{} failed: {}",
-              branchName,
-              remoteName,
-              branchName,
-              e.getMessage());
-        }
-      }
-    } else if (remoteRef != null) {
-      // Remote has the branch, check it out with tracking
-      git.checkout()
-          .setCreateBranch(true)
-          .setName(branchName)
-          .setUpstreamMode(CreateBranchCommand.SetupUpstreamMode.TRACK)
-          .setStartPoint(remoteName + "/" + branchName)
-          .call();
-    } else {
-      // Create new branch from current HEAD (which should be the latest base)
-      git.checkout().setCreateBranch(true).setName(branchName).call();
+    ObjectId start;
+    try {
+      start = chooseStart(branchName, local);
+    } catch (MissingObjectException e) {
+      throw new IOException(
+          "Local branch '"
+              + branchName
+              + "' is damaged: "
+              + e.getMessage()
+              + ". Delete it in "
+              + repoPath
+              + " with 'git update-ref -d refs/heads/"
+              + branchName
+              + "', then commit again. Your changes stay pending",
+          e);
     }
+
+    if (!start.equals(local)) {
+      if (local != null) {
+        logger.info(
+            "Moving local branch {} from {} to {}. The remote has, or once had, all its commits",
+            LogSanitiser.clean(branchName),
+            shortHash(local.getName()),
+            shortHash(start.getName()));
+      }
+      git.branchCreate().setName(branchName).setStartPoint(start.getName()).setForce(true).call();
+      StoredConfig config = repo.getConfig();
+      if (config.getString("branch", branchName, PUSHED_KEY) != null) {
+        config.unset("branch", branchName, PUSHED_KEY);
+        config.save();
+      }
+    }
+    git.checkout().setName(branchName).call();
     logger.debug("Checked out branch {}", branchName);
+    return start;
+  }
+
+  /**
+   * Chooses the commit to build on. Never drops a local commit that the remote has not held, and
+   * never combines or replays history: if that would be needed, throws.
+   */
+  private ObjectId chooseStart(String branchName, ObjectId local) throws IOException {
+    if (local != null && !hasRemote()) {
+      return local;
+    }
+    // If the remote branch is gone, it was merged and deleted, or never pushed.
+    ObjectId remote = remoteTip(branchName);
+    ObjectId pushed = pushedTip(branchName);
+    if (local == null || local.equals(pushed) || contains(remote, local)) {
+      return remote;
+    }
+
+    // The local branch has commits that never reached the remote.
+    if (!pushEnabled) {
+      return local;
+    }
+    boolean onRemote =
+        git.getRepository().exactRef("refs/remotes/" + remoteName + "/" + branchName) != null;
+    boolean remoteKeptItsCommits = pushed == null || contains(remote, pushed);
+    if (remoteKeptItsCommits && (!onRemote || contains(local, remote))) {
+      return local;
+    }
+    throw new IOException(
+        "Local branch '"
+            + branchName
+            + "' has commits that never reached the remote, and the remote branch has changed"
+            + " since. Rename the local branch in "
+            + repoPath
+            + " with 'git branch -m "
+            + branchName
+            + " "
+            + branchName
+            + "-local', then commit again. The renamed branch keeps those commits, and your changes"
+            + " stay pending");
   }
 
   private void pushBranch(String branchName) throws GitAPIException {
     GitAPIException lastException = null;
-    for (int attempt = 1; attempt <= pushRetryCount; attempt++) {
+    int attempts = Math.max(1, pushRetryCount);
+    for (int attempt = 1; attempt <= attempts; attempt++) {
       try {
         requireAccepted(
             git.push()
@@ -507,12 +615,8 @@ public class GitRepoManager {
       } catch (GitAPIException e) {
         lastException = e;
         logger.warn(
-            "Push attempt {}/{} for {} failed: {}",
-            attempt,
-            pushRetryCount,
-            branchName,
-            e.getMessage());
-        if (attempt < pushRetryCount) {
+            "Push attempt {}/{} for {} failed: {}", attempt, attempts, branchName, e.getMessage());
+        if (attempt < attempts) {
           try {
             Thread.sleep(computeRetryDelayMs(attempt));
           } catch (InterruptedException ie) {
@@ -522,7 +626,7 @@ public class GitRepoManager {
         }
       }
     }
-    logger.error("Push of {} failed after {} attempts", branchName, pushRetryCount, lastException);
+    logger.error("Push of {} failed after {} attempts", branchName, attempts, lastException);
     throw lastException;
   }
 
@@ -662,6 +766,10 @@ public class GitRepoManager {
         logger.info("Fetching from remote '{}' (with prune)...", remoteName);
         fetchAndPrune();
       }
+
+      // A stopped process can leave a feature branch checked out, and the resets below move
+      // whichever branch that is.
+      checkoutBaseBranch();
 
       if (targetCommitHash != null && !targetCommitHash.isBlank()) {
         // resolve() parses any full-length hex string without checking existence, so verify the
@@ -932,15 +1040,18 @@ public class GitRepoManager {
       if (!remoteUrl.equals(existingUrl)) {
         config.setString("remote", remoteName, "url", remoteUrl);
         config.save();
-        // The tracking branches describe the old remote. Left in place, the next fetch would prune
-        // them and make unpushed branches look as if someone had deleted them on the new remote.
-        for (Ref stale :
-            git.getRepository()
-                .getRefDatabase()
-                .getRefsByPrefix("refs/remotes/" + remoteName + "/")) {
-          RefUpdate delete = git.getRepository().updateRef(stale.getName(), true);
-          delete.setForceUpdate(true);
-          delete.delete();
+        // The tracking branches describe the old remote. Left in place, they would make local
+        // commits
+        // look as if the new remote had held them.
+        if (!sanitiseUrl(remoteUrl).equals(sanitiseUrl(existingUrl))) {
+          for (Ref stale :
+              git.getRepository()
+                  .getRefDatabase()
+                  .getRefsByPrefix("refs/remotes/" + remoteName + "/")) {
+            RefUpdate delete = git.getRepository().updateRef(stale.getName(), true);
+            delete.setForceUpdate(true);
+            delete.delete();
+          }
         }
         logger.info("Updated remote '{}' URL", remoteName);
       }
