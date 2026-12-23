@@ -40,7 +40,7 @@ This page lists the facts about the plugin for the Open Integration Engine (OIE)
 |---|---|
 | `{username}` | OIE username in lower case, with anything except `a-z`, `0-9` and `-` changed to `-` |
 | `{date}` | Today's date on the server, such as `2026-06-15` |
-| `{environment}` | Environment Name |
+| `{environment}` | Environment Name. Use it to [keep servers on separate branches](using-git-sync.md#share-a-branch-between-servers) |
 | `{branch}` | Base Branch |
 
 The last four settings (Channels, Code Templates, Global Scripts and Channel Groups) control what this node exports. Imports ignore them. Channel Groups also needs Channels turned on, and a snapshot always includes the configuration map template.
@@ -52,7 +52,7 @@ The last four settings (Channels, Code Templates, Global Scripts and Channel Gro
 | `apiKey` | Empty (off) | Shared secret for the promotion endpoints, encrypted at rest. If the plugin cannot decrypt it, promotions and previews get a 403 until you set it again |
 | `driftBranchPattern` | Empty (off) | Branch for [manual edits on production](using-git-sync.md#track-manual-edits-on-production). Takes the same tokens |
 | `remoteName` | `origin` | Name of the Git remote |
-| `pushRetryCount` | `3` | Number of push attempts |
+| `pushRetryCount` | `3` | Number of push attempts. The plugin always makes at least one. If all fail, it undoes the commit |
 | `pushRetryDelayMs` | `2000` | Wait before the second attempt. It doubles each time, up to 30 seconds |
 | `lastPromotedCommit` | None | The plugin sets this after each clean promotion |
 

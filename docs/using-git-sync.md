@@ -32,7 +32,7 @@ In the admin console, go to **Settings > Git Sync**, enter the settings for the 
 | Local Repo Path | `/opt/oie/appdata/git-sync-repo` (or leave as default) |
 | Remote URL | `https://github.com/your-org/oie-channels.git` |
 | Base Branch | `main` |
-| Branch Pattern | `gitsync/{username}/{date}` |
+| Branch Pattern | `gitsync/{username}/{date}`. If you have several servers, see [Share a branch between servers](#share-a-branch-between-servers) |
 | Push to remote after each commit | Ticked |
 | Authentication Type | `HTTPS_TOKEN` |
 | Username | Your Git username. The plugin sends no credential if this is blank |
@@ -58,7 +58,7 @@ After you save, refresh the panel. The status bar shows **Active** once the plug
 4. Click **Commit**.
 5. Open a pull request from the branch. If push is off, the branch is only in the local clone.
 
-**Discard All** in the same dialog empties your pending changes. You cannot undo it, but the channels in OIE do not change. It does not remove a commit that a failed push left behind.
+**Discard All** in the same dialog empties your pending changes. You cannot undo it, but the channels in OIE do not change.
 
 If another user saves the same channel or library after you, the pending change moves from your list to theirs. This matches the OIE rule that the last save wins.
 
@@ -66,17 +66,27 @@ The commit author is the OIE user's first name, last name and email. A user with
 
 ### When commits reach the remote
 
-With push on, a commit that succeeds is on the remote. If the push fails or the remote rejects it, you get an error, and your changes stay pending.
+With push on, a commit that succeeds is on the remote. If the push fails or the remote rejects it, you get an error. The plugin undoes the commit and your changes stay pending, so you can commit them again or discard them.
 
-| Situation | What the plugin does |
-|---|---|
-| A push failed | Keeps the commit on the local branch. Your next commit to that branch publishes it, **even if you discarded the pending changes in between** |
-| Push is off | Keeps every commit in the local clone. After you turn push on, the next commit to a branch publishes that branch only |
-| Someone else pushed to the same branch | Merges the remote commits first. If they conflict, you get an error and your changes stay pending |
-| Someone deleted the branch on the remote, and the remote had every commit | Starts the branch again from the base branch. The local clone keeps the old commits under `refs/oie-git-sync/deleted/` |
-| Someone deleted the branch on the remote, but some commits never got there | Keeps the local branch and publishes it again |
+With push off, every commit stays in the local clone. After you turn push on, the next commit to a branch publishes that branch only.
 
 The default branch pattern includes the date, so today's commit does not publish a branch left over from yesterday. Push that one from the clone with Git.
+
+The plugin never merges. With push on, it compares the local branch with the remote before each commit:
+
+| Local branch | What the plugin does |
+|---|---|
+| The remote has, or once had, every local commit | Starts from the remote branch, or from the base branch if someone deleted the remote one. Commits that someone removed from the remote do not come back |
+| Has extra commits, and the remote has nothing else new | Adds your commit and pushes them all |
+| Has extra commits, and someone changed or deleted the remote branch since | Stops with an error that gives a `git branch -m` command. Your changes stay pending |
+
+### Share a branch between servers
+
+**If two servers change the same channel on one branch, the later commit replaces the earlier version of that channel.** The plugin does not combine the two or warn you. The earlier version stays in the branch history, but the pull request shows only the final result.
+
+Servers share a branch when the pattern gives both the same name, such as when one user commits from two servers on the same day. To keep them apart, give each server its own Environment Name and add `{environment}` to **Branch Pattern**. The same applies to `driftBranchPattern`.
+
+Snapshots ignore the pattern. Every server that takes one on the same day uses the same `gitsync/fullsync/{date}` branch. The later snapshot replaces all of the earlier one, including channels that only the first server has.
 
 ## Export everything
 
@@ -131,9 +141,13 @@ The node role must be `BOTH` or `CONTRIBUTOR`, because a `RECEIVER` node records
 |---|---|
 | State is `Enabled (repo not initialised)` | The clone failed, or the existing one did not open, when the plugin started. Check the server log, remote URL and credentials, then save the settings again |
 | `Base branch '...' does not exist locally or on remote` | The remote has no such branch. Create it with at least one commit, or correct **Base Branch** |
-| A commit fails after several push attempts | Your changes stay pending. Fix the connection or token, then commit again, which also publishes the commit that failed. Do not use **Reset Local Repo** first, because it deletes that commit |
+| A commit fails after several push attempts | Your changes stay pending. Fix the connection or token, then commit again |
 | `Remote did not accept` | The remote rejected the push. Look for branch protection rules on the remote, then commit again |
-| `has commits that conflict with the same branch on the remote` | Merge the remote branch if you need its changes, such as through its pull request. Then delete it on the remote and commit again |
+| `has commits that never reached the remote, and the remote branch has changed since` | Run the `git branch -m` command from the message in the local clone, then commit again. The renamed branch keeps the old commits |
+| `could not be undone` | The push failed and its commit is still on the local branch. The next commit to that branch publishes it, **even if you discard the pending changes** |
+| `is damaged` | Git data is missing from the local branch. Run the `git update-ref -d` command from the message, then commit again. This deletes the local branch, with any commits that never reached the remote |
+| `Cannot commit to the base branch` | Push is off and the branch pattern gives the base branch. Change the pattern or turn push on |
+| `has no remote called` | Someone removed or renamed the remote in the local clone. Save the settings again, which adds it back |
 | A promotion returns 403 and the server log says it could not decrypt the API key | [Set the `apiKey` property](reference.md#properties-the-panel-does-not-show) again |
 | An import reports errors | The next import tries the failed artefacts again. Fix the cause and import again |
 | `No changes detected since last promotion` | Git has nothing new. This also appears when only the configuration map template changed |
