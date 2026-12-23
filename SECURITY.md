@@ -39,10 +39,10 @@ When deploying in production:
 
 ### Audit commits with push off
 
-With `pushEnabled=false`, audit commits exist only in the local clone, and two actions lose them:
+With `pushEnabled=false`, audit commits exist only in the local clone. Later commits to the same branch add to the earlier ones.
 
-- A second commit to the same branch replaces the first. A drift pattern that ends in `{date}` gives each day one branch, so only the last commit of the day survives.
-- **Reset Local Repo** deletes the clone and every commit in it.
+- **Reset Local Repo** deletes the clone and every commit in it. Protect the clone if you rely on it as an audit trail.
+- Turning push on publishes a branch only at the next commit to it. A drift pattern that ends in `{date}` starts a new branch each day, so earlier days stay local until someone pushes them with Git.
 
 ## What the plugin already does
 
@@ -52,9 +52,9 @@ With `pushEnabled=false`, audit commits exist only in the local clone, and two a
 | Clean URLs in logs | The plugin removes the user and token from remote URLs of the form `https://user:token@host/repo.git` before it logs them |
 | No circular sync | A guard marks the thread that runs an import, so the resulting saves do not commit the same change back to Git |
 | No configuration map values | The plugin writes only keys and comments to `config-map-template.json`. Values (credentials, environment secrets) never reach Git |
-| Optional API key on promotion | Set the `apiKey` property (encrypted at rest) to require a second check. Callers of `/promote` and `/promote/preview` must then send a matching `X-GitSync-API-Key` header as well as passing the OIE permission check, or get a 403. Empty means off. [Saving the settings panel clears it](docs/reference.md#properties-the-panel-does-not-show) |
+| Optional API key on promotion | Set the `apiKey` property (encrypted at rest) to require a second check. Callers of `/promote` and `/promote/preview` must then send a matching `X-GitSync-API-Key` header as well as passing the OIE permission check, or get a 403. The plugin also refuses with a 403 if it cannot decrypt the stored key, until you set the key again. Empty means off. [Saving the settings panel clears it](docs/reference.md#properties-the-panel-does-not-show) |
 | Production drift tracking | When you set `driftBranchPattern`, manual edits on the node go to a dedicated branch such as `prod-drift/{date}` instead of a user feature branch. That gives an audit trail for out-of-band changes on production. [Saving the settings panel clears it](docs/reference.md#properties-the-panel-does-not-show) |
-| No force push and no automatic `git rebase` | The plugin refuses to rewrite history on the remote. After a squash merge, it recreates a stale local feature branch from the current base tip |
+| No force push and no automatic `git rebase` | The plugin refuses to rewrite history on the remote. If both the remote and local copies of a feature branch have new commits, it merges them while push is on. After someone merges and deletes a branch on the remote, it recreates the local branch from the current base tip |
 | Dedicated feature branches | User commits go to `gitsync/{username}/{date}` branches (you can change the pattern). They never go directly to the trunk branch while the pattern names another branch, so a review gate stays between editor and production |
 | Licence audit trail | Every Java source file has an SPDX header (a standard licence tag) for MPL-2.0 |
 

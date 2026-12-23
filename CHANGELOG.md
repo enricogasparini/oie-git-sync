@@ -13,8 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Security
-- The promotion endpoints now refuse requests when an API key is configured but
-  the server cannot decrypt it. The server log gives the reason.
+- The promotion endpoints now refuse requests if the server cannot decrypt the
+  configured API key.
 
 ### Fixed
 - Committing again after a failed push now pushes the commits that the remote
@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the pending changes.
 - Commits that never reached the remote now stay on their local branch,
   including commits made with push turned off. The plugin still recreates a
-  branch from the base after it was merged and deleted on the remote.
+  branch from the base after someone merges and deletes it on the remote.
 
 ## [1.0.1] - 2026-06-12
 

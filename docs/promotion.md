@@ -48,7 +48,7 @@ curl -X POST https://prod-oie:8443/api/extensions/gitsync/promote \
   </promotionRequest>'
 ```
 
-If the target node has the `apiKey` setting, also pass the shared secret: `-H "X-GitSync-API-Key: $GITSYNC_API_KEY"`. The endpoint returns 403 if the key does not match.
+If the target node has the `apiKey` setting, also pass the shared secret: `-H "X-GitSync-API-Key: $GITSYNC_API_KEY"`. The endpoint returns 403 if the key does not match, or if the target cannot decrypt its stored key. For the second case, set the key again on the target.
 
 The endpoint also accepts the fully qualified element name, `<com.mirth.connect.plugins.gitsync.model.PromotionRequest>`.
 

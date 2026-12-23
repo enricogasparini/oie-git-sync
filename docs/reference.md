@@ -49,7 +49,7 @@ The last four settings (Channels, Code Templates, Global Scripts and Channel Gro
 
 | Property | Default | Purpose |
 |---|---|---|
-| `apiKey` | Empty (off) | Shared secret for the promotion endpoints, encrypted at rest |
+| `apiKey` | Empty (off) | Shared secret for the promotion endpoints, encrypted at rest. If the plugin cannot decrypt it, promotions and previews get a 403 until you set it again |
 | `driftBranchPattern` | Empty (off) | Branch for [manual edits on production](using-git-sync.md#track-manual-edits-on-production). Takes the same tokens |
 | `remoteName` | `origin` | Name of the Git remote |
 | `pushRetryCount` | `3` | Number of push attempts |
