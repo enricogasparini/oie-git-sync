@@ -26,6 +26,7 @@ import com.mirth.connect.model.ServerEventContext;
 import com.mirth.connect.model.codetemplates.BasicCodeTemplateProperties;
 import com.mirth.connect.model.codetemplates.CodeTemplate;
 import com.mirth.connect.model.codetemplates.CodeTemplateLibrary;
+import com.mirth.connect.model.codetemplates.CodeTemplateLibrarySaveResult;
 import com.mirth.connect.model.codetemplates.CodeTemplateProperties.CodeTemplateType;
 import com.mirth.connect.model.converters.ObjectXMLSerializer;
 import com.mirth.connect.plugins.gitsync.model.GitSyncStatus;
@@ -520,11 +521,23 @@ class GitSyncPluginTest {
                 when(serializer.deserialize(anyString(), eq(CodeTemplateLibrary.class)))
                         .thenAnswer(call -> library(call.<String>getArgument(0).split(",")));
 
+                CodeTemplateController templates = mock(CodeTemplateController.class);
+                when(ControllerFactory.getFactory().createCodeTemplateController())
+                        .thenReturn(templates);
+                when(templates.getCodeTemplates(any()))
+                        .thenReturn(List.of(template("t1"), template("t2")));
+                when(templates.getLibraryById("lib-1")).thenReturn(library("t1", "t2"));
+                CodeTemplateLibrarySaveResult accepted = new CodeTemplateLibrarySaveResult();
+                accepted.setLibrariesSuccess(true);
+                when(templates.updateLibrariesAndTemplates(any(), any(), any(), any(), any(),
+                        org.mockito.ArgumentMatchers.anyBoolean())).thenReturn(accepted);
+
                 saveLibrary(library("t1", "t2"));
                 String first = plugin.commitPending("alice", "Two templates");
                 // Saved twice before the commit, so the pending copy must drop the template too.
                 saveLibrary(library("t1", "t2"));
                 saveLibrary(library("t1"));
+                when(templates.getLibraryById("lib-1")).thenReturn(library("t1"));
                 String second = plugin.commitPending("alice", "One template");
 
                 assertNotNull(inRemote(first, "code-templates/lib-1/t2.xml"));
@@ -532,9 +545,7 @@ class GitSyncPluginTest {
                 assertNotNull(inRemote(second, "code-templates/lib-1/t1.xml"));
                 assertNull(inRemote(second, "code-templates/lib-1/t2.xml"));
 
-                CodeTemplateController templates = mock(CodeTemplateController.class);
-                when(ControllerFactory.getFactory().createCodeTemplateController())
-                        .thenReturn(templates);
+                when(templates.getLibraryById("lib-1")).thenReturn(library("t1", "t2"));
                 when(templates.getLibraries(any(), org.mockito.ArgumentMatchers.anyBoolean()))
                         .thenReturn(List.of(library("t1", "t2")));
                 GitRepoManager receiver = new GitRepoManager(target);
@@ -583,12 +594,15 @@ class GitSyncPluginTest {
 
                 saveChannel("channel.xml");
                 FileUtils.deleteRecursively(copy);
-                assertNull(plugin.commitPending("alice", "No copy"));
+                assertThrows(java.io.IOException.class,
+                        () -> plugin.commitPending("alice", "No copy"));
 
                 saveChannel("channel.xml");
                 Files.delete(copy.resolve("channel.xml"));
-                assertNull(plugin.commitPending("alice", "Empty copy"));
+                assertThrows(java.io.IOException.class,
+                        () -> plugin.commitPending("alice", "Empty copy"));
 
+                assertEquals(1, plugin.getPending("alice").size());
                 assertEquals(hash, inRemote("refs/heads/work/alice", null));
                 assertNotNull(inRemote(hash, "channels/ch-1/channel.xml"));
             }

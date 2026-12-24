@@ -10,6 +10,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectWriter;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.mirth.connect.model.codetemplates.CodeTemplate;
 import com.mirth.connect.plugins.gitsync.model.PendingChange;
 import com.mirth.connect.plugins.gitsync.model.PendingChange.Action;
 import com.mirth.connect.plugins.gitsync.model.PendingChange.Type;
@@ -117,20 +118,41 @@ public class PendingChangeTracker {
       if (Files.exists(written)) {
         Path target = artefactDir(userDir, change.getType(), change.getId());
         Files.createDirectories(target);
-        FileUtils.deleteRecursively(target);
-        Files.move(written, target);
+        Path earlier = staging.resolve(".earlier");
+        Files.move(target, earlier);
+        try {
+          Files.move(written, target);
+        } catch (IOException e) {
+          Files.move(earlier, target);
+          throw e;
+        }
       }
     } finally {
       FileUtils.deleteRecursivelyQuietly(staging);
     }
   }
 
-  /** Returns true if the user's pending copy of a library holds all its templates in full. */
-  public boolean isLibraryComplete(String username, String libraryId) throws IOException {
+  /** Reads the templates in the user's pending copy of a library, or none if it is unreadable. */
+  public List<CodeTemplate> getPendingTemplates(String username, String libraryId) {
     lock.lock();
     try {
-      return CodeTemplateContent.isComplete(
+      return CodeTemplateContent.readTemplates(
           artefactDir(userDir(username), Type.CODE_TEMPLATE_LIBRARY, libraryId));
+    } catch (Exception e) {
+      logger.warn("Could not read the pending copy of library {}", LogSanitiser.clean(libraryId));
+      return List.of();
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /** Returns true if the user still has a pending change that writes this artefact. */
+  public boolean isPendingModify(String username, Type type, String id) throws IOException {
+    lock.lock();
+    try {
+      return loadManifest(username).getChanges().stream()
+          .anyMatch(
+              c -> c.getType() == type && c.getAction() == Action.MODIFY && id.equals(c.getId()));
     } finally {
       lock.unlock();
     }

@@ -38,6 +38,7 @@ import javax.swing.JPanel;
 import javax.swing.JPasswordField;
 import javax.swing.JScrollPane;
 import javax.swing.JTable;
+import javax.swing.JTextArea;
 import javax.swing.JTextField;
 import javax.swing.SwingWorker;
 import javax.swing.border.TitledBorder;
@@ -417,8 +418,9 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
               if (result.getRecords().isEmpty()) {
                 String msg =
                     "No changes detected since last " + (isRestore ? "restore" : "promotion") + ".";
-                if (!result.getWarnings().isEmpty()) {
-                  msg += "\n\n" + String.join("\n", result.getWarnings());
+                String notes = problems(result);
+                if (!notes.isEmpty()) {
+                  msg += "\n\n" + notes;
                 }
                 parent.alertInformation(parent, msg);
                 return;
@@ -437,7 +439,7 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
   private void showImportPreviewDialog(PromotionResult preview, boolean fresh) {
     String title = fresh ? "Restore from Main - Preview" : "Import from Git - Preview";
     JDialog dialog = new JDialog(parent, title, true);
-    dialog.setLayout(new MigLayout("insets 12, fill, gap 6", "[grow,fill]", "[][grow,fill][][]"));
+    dialog.setLayout(new MigLayout("insets 12, fill, gap 6", "[grow,fill]", "[][grow,fill][][][]"));
     dialog.setSize(700, 500);
     dialog.setLocationRelativeTo(parent);
 
@@ -456,6 +458,16 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     JTable table = new JTable(model);
     table.setRowHeight(20);
     dialog.add(new JScrollPane(table), "grow, wrap");
+
+    String problems = problems(preview);
+    if (!problems.isEmpty()) {
+      JTextArea problemsArea = new JTextArea(problems, 6, 0);
+      problemsArea.setEditable(false);
+      problemsArea.setLineWrap(true);
+      problemsArea.setWrapStyleWord(true);
+      problemsArea.setCaretPosition(0);
+      dialog.add(new JScrollPane(problemsArea), "growx, hmin 100, wrap");
+    }
 
     JCheckBox deployCheckbox = new JCheckBox("Deploy channels after import");
     deployCheckbox.setBackground(UIConstants.BACKGROUND_COLOR);
@@ -479,6 +491,20 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
         });
 
     dialog.setVisible(true);
+  }
+
+  /** Returns the errors and warnings of an import or its preview as text, or an empty string. */
+  static String problems(PromotionResult result) {
+    StringBuilder text = new StringBuilder();
+    if (!result.getErrors().isEmpty()) {
+      text.append("Errors:\n").append(String.join("\n", result.getErrors()));
+    }
+    if (!result.getWarnings().isEmpty()) {
+      text.append(text.isEmpty() ? "" : "\n\n")
+          .append("Warnings:\n")
+          .append(String.join("\n", result.getWarnings()));
+    }
+    return text.toString();
   }
 
   private void executeImport(boolean fresh, boolean deploy) {
@@ -547,11 +573,9 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
                       .append(result.getChannelsDeployed())
                       .append(" channel(s)");
                 }
-                if (!result.getWarnings().isEmpty()) {
-                  msg.append("\n\nWarnings:\n").append(String.join("\n", result.getWarnings()));
-                }
-                if (!result.getErrors().isEmpty()) {
-                  msg.append("\n\nErrors:\n").append(String.join("\n", result.getErrors()));
+                String notes = problems(result);
+                if (!notes.isEmpty()) {
+                  msg.append("\n\n").append(notes);
                 }
                 parent.alertInformation(parent, msg.toString());
               }
@@ -1061,8 +1085,7 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
   }
 
   private void initLayout() {
-    setLayout(
-        new MigLayout("insets 12, novisualpadding, hidemode 3, gap 6", "[right][left,grow]", "[]"));
+    setLayout(new MigLayout("insets 12, novisualpadding, gap 6", "[right][left,grow]", "[]"));
 
     // Status bar
     JPanel statusPanel =
@@ -1099,8 +1122,7 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
 
     // Repository section
     JPanel repoPanel =
-        new JPanel(
-            new MigLayout("insets 8, novisualpadding, hidemode 3, gap 6", "[right][grow,fill]"));
+        new JPanel(new MigLayout("insets 8, novisualpadding, gap 6", "[right][grow,fill]"));
     repoPanel.setBackground(UIConstants.BACKGROUND_COLOR);
     repoPanel.setBorder(
         BorderFactory.createTitledBorder(
@@ -1125,8 +1147,7 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
 
     // Credentials section
     JPanel credPanel =
-        new JPanel(
-            new MigLayout("insets 8, novisualpadding, hidemode 3, gap 6", "[right][grow,fill]"));
+        new JPanel(new MigLayout("insets 8, novisualpadding, gap 6", "[right][grow,fill]"));
     credPanel.setBackground(UIConstants.BACKGROUND_COLOR);
     credPanel.setBorder(
         BorderFactory.createTitledBorder(
@@ -1146,8 +1167,7 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
 
     // Commit section
     JPanel commitPanel =
-        new JPanel(
-            new MigLayout("insets 8, novisualpadding, hidemode 3, gap 6", "[right][grow,fill]"));
+        new JPanel(new MigLayout("insets 8, novisualpadding, gap 6", "[right][grow,fill]"));
     commitPanel.setBackground(UIConstants.BACKGROUND_COLOR);
     commitPanel.setBorder(
         BorderFactory.createTitledBorder(
@@ -1166,7 +1186,7 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     add(commitPanel, "span 2, growx, wrap para");
 
     // Scope section
-    JPanel scopePanel = new JPanel(new MigLayout("insets 8, novisualpadding, hidemode 3, gap 6"));
+    JPanel scopePanel = new JPanel(new MigLayout("insets 8, novisualpadding, gap 6"));
     scopePanel.setBackground(UIConstants.BACKGROUND_COLOR);
     scopePanel.setBorder(
         BorderFactory.createTitledBorder(

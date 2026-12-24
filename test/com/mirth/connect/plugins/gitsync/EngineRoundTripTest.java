@@ -1,0 +1,753 @@
+/*
+ * SPDX-License-Identifier: MPL-2.0
+ */
+
+package com.mirth.connect.plugins.gitsync;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
+
+import com.mirth.connect.model.Channel;
+import com.mirth.connect.model.ChannelGroup;
+import com.mirth.connect.model.Connector;
+import com.mirth.connect.model.ServerEventContext;
+import com.mirth.connect.model.User;
+import com.mirth.connect.model.codetemplates.CodeTemplate;
+import com.mirth.connect.model.codetemplates.CodeTemplateContextSet;
+import com.mirth.connect.model.codetemplates.CodeTemplateLibrary;
+import com.mirth.connect.model.codetemplates.CodeTemplateProperties.CodeTemplateType;
+import com.mirth.connect.model.converters.ObjectXMLSerializer;
+import com.mirth.connect.plugins.CodeTemplateServerPlugin;
+import com.mirth.connect.plugins.gitsync.model.PromotionRequest;
+import com.mirth.connect.plugins.gitsync.model.PromotionResult;
+import com.mirth.connect.plugins.gitsync.model.SyncRecord;
+import com.mirth.connect.server.controllers.ChannelController;
+import com.mirth.connect.server.controllers.ConfigurationController;
+import com.mirth.connect.server.controllers.ControllerFactory;
+import com.mirth.connect.server.controllers.DefaultCodeTemplateController;
+import com.mirth.connect.server.controllers.ExtensionController;
+import com.mirth.connect.server.util.DatabaseUtil;
+import com.mirth.connect.server.util.SqlConfig;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Properties;
+import java.util.Set;
+import java.util.TreeMap;
+
+import org.apache.ibatis.session.SqlSessionManager;
+import org.eclipse.jgit.api.Git;
+import org.eclipse.jgit.lib.ObjectId;
+import org.eclipse.jgit.lib.RefUpdate;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
+
+/**
+ * Takes code templates and channels from one server through Git to another. The code templates go
+ * through the engine's own controller, cache and serialiser, over a database held in memory, so
+ * the hooks run in the engine's order with the engine's objects.
+ */
+class EngineRoundTripTest {
+
+    private static final ServerEventContext ALICE = new ServerEventContext(7);
+    private static final ObjectXMLSerializer XML = ObjectXMLSerializer.getInstance();
+    private static final String SNAPSHOT = "refs/heads/gitsync/fullsync/" + LocalDate.now();
+
+    @TempDir
+    Path root;
+
+    private final List<AutoCloseable> mocks = new ArrayList<>();
+    private final List<GitSyncPlugin> plugins = new ArrayList<>();
+    private Path bare;
+    private ExtensionController extensions;
+    private ChannelController channelController;
+    private Server current;
+    private Server source;
+    private Server target;
+
+    /** One OIE server: its tables, its code template controller, its channels and its plugin. */
+    private static final class Server {
+        Map<String, Object[]> libraries = new LinkedHashMap<>();
+        Map<String, Object[]> templates = new LinkedHashMap<>();
+        /** What a lagging replica still returns, or null. */
+        Server replica;
+        final Set<String> unreadableRows = new HashSet<>();
+        final Map<String, Channel> channels = new LinkedHashMap<>();
+        final List<ChannelGroup> groups = new ArrayList<>();
+        DefaultCodeTemplateController controller;
+        GitSyncPlugin plugin;
+        Path clone;
+
+        Map<String, Object[]> table(String query) {
+            return query.contains("Library") ? libraries : templates;
+        }
+    }
+
+    @BeforeAll
+    static void initialiseTheEngineSerialiser() throws Exception {
+        if (XML.getNormalizedVersion() == null) {
+            XML.init("4.5.2");
+        }
+    }
+
+    @BeforeEach
+    void setUp() throws Exception {
+        MockedStatic<ControllerFactory> factory =
+                mockStatic(ControllerFactory.class, Mockito.RETURNS_DEEP_STUBS);
+        mocks.add(factory);
+        User alice = new User();
+        alice.setId(7);
+        alice.setUsername("alice");
+        when(ControllerFactory.getFactory().createUserController().getUser(any(), any()))
+                .thenReturn(alice);
+        extensions = mock(ExtensionController.class);
+        when(ControllerFactory.getFactory().createExtensionController()).thenReturn(extensions);
+        channelController = mock(ChannelController.class);
+        when(ControllerFactory.getFactory().createChannelController())
+                .thenReturn(channelController);
+        when(channelController.getChannels(any()))
+                .thenAnswer(call -> new ArrayList<>(current.channels.values()));
+        when(channelController.getChannelById(anyString()))
+                .thenAnswer(call -> current.channels.get(call.<String>getArgument(0)));
+        when(channelController.getChannelGroups(any()))
+                .thenAnswer(call -> new ArrayList<>(current.groups));
+        when(channelController.updateChannel(any(), any(), anyBoolean(), any())).thenReturn(true);
+        when(channelController.updateChannelGroups(any(), any(), anyBoolean())).thenReturn(true);
+        MockedStatic<ConfigurationController> configuration =
+                mockStatic(ConfigurationController.class);
+        mocks.add(configuration);
+        ConfigurationController config = mock(ConfigurationController.class);
+        configuration.when(ConfigurationController::getInstance).thenReturn(config);
+
+        MockedStatic<SqlConfig> sql = mockStatic(SqlConfig.class);
+        mocks.add(sql);
+        SqlConfig sqlConfig = mock(SqlConfig.class);
+        sql.when(SqlConfig::getInstance).thenReturn(sqlConfig);
+        SqlSessionManager primary = database(false);
+        SqlSessionManager readOnly = database(true);
+        when(sqlConfig.getSqlSessionManager()).thenReturn(primary);
+        when(sqlConfig.getReadOnlySqlSessionManager()).thenReturn(readOnly);
+        when(sqlConfig.isSplitReadWrite()).thenReturn(true);
+        mocks.add(mockStatic(DatabaseUtil.class));
+
+        bare = Files.createDirectories(root.resolve("bare"));
+        Git.init().setBare(true).setDirectory(bare.toFile()).setInitialBranch("main")
+                .call().close();
+        changeMain(work -> Files.writeString(work.resolve("README.md"), "seed"));
+        source = server("source");
+        target = server("target");
+    }
+
+    @AfterEach
+    void tearDown() throws Exception {
+        for (GitSyncPlugin plugin : plugins) {
+            plugin.stop();
+        }
+        for (int i = mocks.size() - 1; i >= 0; i--) {
+            mocks.get(i).close();
+        }
+        SyncGuard.clearSuppression();
+    }
+
+    // -------------------------------------------------------------------
+    // Imports
+    // -------------------------------------------------------------------
+
+    @Test
+    void aTemplateThatMovedBetweenLibrariesStaysOnTheTarget() throws Exception {
+        twoLibrariesOnBothServers();
+
+        save(source, List.of(library("A", "t1"), library("B", "t3", "t2")), List.of());
+        merge(commit());
+
+        assertClean(promote(true));
+        assertEquals("{A=[t1:one], B=[t2:two, t3:three]}", state(target));
+    }
+
+    @Test
+    void aMoveImportsWhenGitHasOnlyTheReceivingLibrary() throws Exception {
+        twoLibrariesOnBothServers();
+
+        save(source, List.of(library("A", "t1"), library("B", "t3", "t2")), List.of());
+        String commit = commit();
+        changeMain(work -> {
+            for (String file : List.of("library.xml", "t2.xml", "t3.xml")) {
+                Path path = work.resolve("code-templates/B/" + file);
+                Files.writeString(path, inGit(commit, "code-templates/B/" + file));
+            }
+        });
+
+        assertClean(promote(true));
+        assertEquals("{A=[t1:one], B=[t2:two, t3:three]}", state(target));
+    }
+
+    @Test
+    void aLibraryThatCannotBeReadFromGitStopsTheImportOfAllLibraries() throws Exception {
+        twoLibrariesOnBothServers();
+        String before = state(target);
+        String promoted = lastPromoted();
+        save(source, List.of(library("A", "t1"), library("B", "t3", "t2")), List.of());
+        String commit = commit();
+        merge(commit);
+        for (String damaged : List.of("library.xml", "t2.xml")) {
+            changeMain(work ->
+                    Files.writeString(work.resolve("code-templates/B/" + damaged), "<broken"));
+
+            PromotionResult preview = promote(true, true);
+            PromotionResult result = promote(true);
+
+            assertErrorsName("B", preview);
+            assertErrorsName("B", result);
+            assertTrue(result.getRecords().stream().noneMatch(SyncRecord::isSuccess));
+            assertEquals(before, state(target));
+            assertEquals(promoted, lastPromoted());
+            merge(commit);
+        }
+    }
+
+    @Test
+    void aFileMissingFromALibraryInGitIsNotTakenForADeletion() throws Exception {
+        twoLibrariesOnBothServers();
+        String before = state(target);
+        String good = inGitHash("main");
+        for (String missing : List.of("t2.xml", "library.xml")) {
+            changeMain(work -> Files.delete(work.resolve("code-templates/A/" + missing)));
+
+            assertErrorsName("A", promote(true, true));
+            assertErrorsName("A", promote(true));
+
+            assertEquals(before, state(target));
+            merge(good);
+        }
+    }
+
+    @Test
+    void anImportThatTheEngineRefusesFailsAndCanBeTriedAgain() throws Exception {
+        save(source, List.of(library("A", "t1")), List.of(template("t1", "one")));
+        merge(commit());
+        assertClean(promote(true));
+        String promoted = lastPromoted();
+        SyncGuard.runSuppressed(() -> save(target, List.of(library("A", "t1")),
+                List.of(template("t1", "edited_on_target"))));
+        save(source, List.of(library("A", "t1")), List.of(template("t1", "two")));
+        save(source, List.of(library("A", "t1")), List.of(template("t1", "three")));
+        merge(commit());
+
+        PromotionResult refused = promote(false);
+
+        assertErrorsName("overwrite=false", refused);
+        assertTrue(refused.getRecords().stream().noneMatch(SyncRecord::isSuccess));
+        assertEquals("{A=[t1:edited_on_target]}", state(target));
+        assertEquals(promoted, lastPromoted());
+        assertClean(promote(true));
+        assertEquals("{A=[t1:three]}", state(target));
+    }
+
+    @Test
+    void aTemplateThatTheEngineRejectsFailsTheImport() throws Exception {
+        save(source, List.of(library("A", "t1", "t2")),
+                List.of(template("t1", "one"), template("t2", "two")));
+        String commit = commit();
+        merge(commit);
+        changeMain(work -> {
+            Path file = work.resolve("code-templates/A/t2.xml");
+            Files.writeString(file, Files.readString(file).replace("two", "return ((;"));
+        });
+
+        PromotionResult result = promote(true);
+
+        assertErrorsName("t2", result);
+        assertFalse(result.getRecords().get(0).isSuccess());
+        assertNull(lastPromoted());
+    }
+
+    @Test
+    void anImportKeepsATemplateThatTheTargetCannotRead() throws Exception {
+        twoLibrariesOnBothServers();
+        target.controller = newController();
+        target.unreadableRows.add("t3");
+        save(source, List.of(library("A", "t1", "t2"), library("B", "t3")),
+                List.of(template("t1", "changed")));
+        merge(commit());
+
+        promote(true);
+
+        target.unreadableRows.clear();
+        target.controller = newController();
+        assertEquals("{A=[t1:changed, t2:two], B=[t3:three]}", state(target));
+    }
+
+    @Test
+    void anUnreadableChannelStopsTheRemovalOfOthers() throws Exception {
+        for (String id : List.of("c1", "c2", "c3")) {
+            source.channels.put(id, channel(id));
+            target.channels.put(id, channel(id));
+        }
+        merge(snapshot());
+        assertClean(promote(true));
+        String promoted = lastPromoted();
+        Mockito.clearInvocations(channelController);
+        String good = inGitHash("main");
+        for (String damage : List.of("broken", "invalid", "missing")) {
+            changeMain(work -> {
+                FileUtils.deleteRecursively(work.resolve("channels/c1"));
+                Path file = work.resolve("channels/c2/channel.xml");
+                if (damage.equals("broken")) {
+                    Files.writeString(file, "<channel><broken");
+                } else if (damage.equals("invalid")) {
+                    Files.writeString(file, "<channel version=\"4.5.2\"><id>c2</id>"
+                            + "<name>c2</name><revision>1</revision><sourceConnector>"
+                            + "<metaDataId>x</metaDataId></sourceConnector></channel>");
+                } else {
+                    Files.delete(file);
+                }
+            });
+
+            assertErrorsName("c2", promote(true, true));
+            PromotionResult result = promote(true);
+
+            assertErrorsName("c2", result);
+            assertErrorsName("c1", result);
+            verify(channelController, never()).removeChannel(any(), any());
+            assertEquals(promoted, lastPromoted());
+            merge(good);
+        }
+
+        changeMain(work -> FileUtils.deleteRecursively(work.resolve("channels/c1")));
+        assertClean(promote(true));
+        verify(channelController).removeChannel(any(), any());
+    }
+
+    @Test
+    void aRefusedChannelOrGroupFailsTheImport() throws Exception {
+        source.channels.put("c1", channel("c1"));
+        source.groups.add(group("g1"));
+        merge(snapshot());
+        when(channelController.updateChannel(any(), any(), anyBoolean(), any())).thenReturn(false);
+        when(channelController.updateChannelGroups(any(), any(), anyBoolean())).thenReturn(false);
+
+        PromotionResult result = promote(false);
+
+        assertErrorsName("c1", result);
+        assertErrorsName("Channel groups", result);
+        assertTrue(result.getRecords().stream().noneMatch(SyncRecord::isSuccess));
+        assertNull(lastPromoted());
+    }
+
+    @Test
+    void anUnreadableGroupStopsTheImportOfAllGroups() throws Exception {
+        source.groups.add(group("g1"));
+        source.groups.add(group("g2"));
+        merge(snapshot());
+        changeMain(work -> Files.writeString(work.resolve("channel-groups/g2.xml"), "<broken"));
+
+        assertErrorsName("g2", promote(true, true));
+        assertErrorsName("g2", promote(true));
+
+        verify(channelController, never()).updateChannelGroups(any(), any(), anyBoolean());
+    }
+
+    // -------------------------------------------------------------------
+    // Snapshots
+    // -------------------------------------------------------------------
+
+    @Test
+    void aSnapshotNamesEveryFailedExportAndCommitsNothing() throws Exception {
+        source.channels.put("c1", channel("c1"));
+        source.channels.put("c2", channel("c2"));
+        save(source, List.of(library("A", "t1", "t2")),
+                List.of(template("t1", "one"), template("t2", "two")));
+        String before = snapshot();
+
+        source.channels.put("c1", brokenChannel("c1"));
+        source.controller = newController();
+        source.unreadableRows.add("t2");
+        use(source);
+        when(channelController.getChannelGroups(any())).thenThrow(new RuntimeException("groups"));
+        when(ControllerFactory.getFactory().createScriptController().getGlobalScripts())
+                .thenThrow(new RuntimeException("scripts"));
+        Exception e = assertThrows(Exception.class, source.plugin::triggerFullSync);
+
+        for (String name : List.of("c1", "t2", "groups", "scripts")) {
+            assertTrue(e.getMessage().contains(name), e.getMessage());
+        }
+        assertEquals(before, inGitHash(SNAPSHOT));
+        List<SyncRecord> log = source.plugin.getSyncLog(4);
+        assertEquals(4, log.size());
+        assertTrue(log.stream().noneMatch(SyncRecord::isSuccess));
+    }
+
+    @Test
+    void aSnapshotStopsIfTheServerCannotListItsLibrariesOrChannels() throws Exception {
+        use(source);
+        when(channelController.getChannels(any())).thenThrow(new RuntimeException("no channels"));
+
+        Exception e = assertThrows(Exception.class, source.plugin::triggerFullSync);
+
+        assertTrue(e.getMessage().contains("no channels"), e.getMessage());
+        assertNull(inGitHash(SNAPSHOT));
+    }
+
+    // -------------------------------------------------------------------
+    // Commits
+    // -------------------------------------------------------------------
+
+    @Test
+    void everyKindOfTemplateChangeReachesTheTarget() throws Exception {
+        save(source, List.of(library("A", "t1")), List.of(template("t1", "one")));
+        merge(commit());
+        assertClean(promote(true));
+
+        save(source, List.of(library("A", "t1")), List.of(template("t1", "edited")));
+        merge(commit());
+        assertClean(promote(true));
+        assertEquals("{A=[t1:edited]}", state(target));
+
+        save(source, List.of(library("A", "t1", "t2")), List.of(template("t2", "two")));
+        merge(commit());
+        assertClean(promote(true));
+        assertEquals("{A=[t1:edited, t2:two]}", state(target));
+
+        save(source, List.of(library("A", "t2")), List.of(), "t1");
+        merge(commit());
+        assertClean(promote(true));
+        assertEquals("{A=[t2:two]}", state(target));
+    }
+
+    @Test
+    void aLaggingReplicaNeverPutsOldCodeInGit() throws Exception {
+        save(source, List.of(library("A", "t1")), List.of(template("t1", "oldCode")));
+        merge(commit());
+
+        source.replica = copyOf(source);
+        save(source, List.of(library("A", "t1", "t2")),
+                List.of(template("t1", "newCode"), template("t2", "added")));
+        assertTrue(Files.readString(source.clone.resolve(
+                ".gitsync-pending/alice/code-templates/A/t1.xml")).contains("newCode"));
+        Exception e = assertThrows(IllegalStateException.class, this::commit);
+        assertTrue(e.getMessage().contains("older version"), e.getMessage());
+        assertEquals(1, source.plugin.getPending("alice").size());
+
+        source.replica = null;
+        String commit = commit();
+        assertTrue(inGit(commit, "code-templates/A/t1.xml").contains("newCode"));
+        assertTrue(inGit(commit, "code-templates/A/t2.xml").contains("added"));
+
+        source.replica = copyOf(source);
+        save(source, List.of(library("A", "t1", "t2")), List.of(template("t1", "newerCode")));
+        e = assertThrows(IllegalStateException.class, this::commit);
+        assertTrue(e.getMessage().contains("t1"), e.getMessage());
+        source.replica = null;
+        assertTrue(inGit(commit(), "code-templates/A/t1.xml").contains("newerCode"));
+    }
+
+    @Test
+    void aChannelWithoutItsPendingCopyStaysPendingUntilDiscardedOrSavedAgain() throws Exception {
+        use(source);
+        source.plugin.save(channel("c1"), ALICE);
+        source.plugin.save(channel("c2"), ALICE);
+        Path copy = source.clone.resolve(".gitsync-pending/alice/channels/c1");
+        FileUtils.deleteRecursively(copy);
+
+        Exception e = assertThrows(Exception.class, this::commit);
+
+        assertTrue(e.getMessage().contains("name c1"), e.getMessage());
+        assertTrue(e.getMessage().contains("Discard All"), e.getMessage());
+        assertEquals(2, source.plugin.getPending("alice").size());
+        assertNull(inGitHash("refs/heads/work/alice"));
+        assertFalse(source.plugin.getSyncLog(1).get(0).isSuccess());
+
+        source.plugin.save(channel("c1"), ALICE);
+        assertNotNull(commit());
+        assertTrue(source.plugin.getPending("alice").isEmpty());
+
+        source.plugin.save(channel("c1"), ALICE);
+        FileUtils.deleteRecursively(copy);
+        source.plugin.discardPending("alice");
+        assertTrue(source.plugin.getPending("alice").isEmpty());
+        assertNull(commit());
+    }
+
+    // -------------------------------------------------------------------
+    // Servers
+    // -------------------------------------------------------------------
+
+    private Server server(String name) throws Exception {
+        Server server = new Server();
+        server.controller = newController();
+        server.clone = Files.createDirectories(root.resolve(name));
+        server.plugin = new GitSyncPlugin();
+        plugins.add(server.plugin);
+        Properties props = server.plugin.getDefaultProperties();
+        props.setProperty(GitSyncProperties.ENABLED, "true");
+        props.setProperty(GitSyncProperties.REPO_PATH, server.clone.toString());
+        props.setProperty(GitSyncProperties.NODE_ROLE, NodeRole.BOTH.name());
+        props.setProperty(GitSyncProperties.REMOTE_URL, bare.toUri().toString());
+        props.setProperty(GitSyncProperties.COMMIT_BRANCH_PATTERN, "work/{username}");
+        props.setProperty(GitSyncProperties.PUSH_RETRY_COUNT, "1");
+        when(extensions.getPluginProperties(anyString())).thenAnswer(call -> new Properties());
+        server.plugin.init(props);
+        server.plugin.start();
+        return server;
+    }
+
+    private static DefaultCodeTemplateController newController() throws Exception {
+        var constructor = DefaultCodeTemplateController.class.getDeclaredConstructor();
+        constructor.setAccessible(true);
+        return constructor.newInstance();
+    }
+
+    /** Makes the engine's singletons answer for this server. */
+    private void use(Server server) {
+        current = server;
+        when(ControllerFactory.getFactory().createCodeTemplateController())
+                .thenReturn(server.controller);
+        Map<String, CodeTemplateServerPlugin> hooks = Map.of("gitsync", server.plugin);
+        when(extensions.getCodeTemplateServerPlugins()).thenReturn(hooks);
+    }
+
+    private SqlSessionManager database(boolean readOnly) {
+        SqlSessionManager sql = mock(SqlSessionManager.class);
+        when(sql.insert(anyString(), any()))
+                .thenAnswer(call -> write(call.getArgument(0), call.getArgument(1)));
+        when(sql.update(anyString(), any()))
+                .thenAnswer(call -> write(call.getArgument(0), call.getArgument(1)));
+        when(sql.delete(anyString(), any())).thenAnswer(call -> {
+            current.table(call.getArgument(0)).remove(call.<String>getArgument(1));
+            return 1;
+        });
+        when(sql.selectList(anyString())).thenAnswer(call -> {
+            List<Object> revisions = new ArrayList<>();
+            seenBy(readOnly).table(call.getArgument(0)).forEach((id, row) -> {
+                Map<String, Object> revision = new HashMap<>();
+                revision.put("id", id);
+                revision.put("revision", row[0]);
+                revisions.add(revision);
+            });
+            return revisions;
+        });
+        when(sql.selectOne(anyString(), any())).thenAnswer(call -> {
+            String query = call.getArgument(0);
+            String id = call.getArgument(1);
+            if (current.unreadableRows.contains(id)) {
+                throw new IllegalStateException("row unreadable");
+            }
+            Object[] row = seenBy(readOnly).table(query).get(id);
+            if (row == null) {
+                return null;
+            }
+            return query.contains("Library")
+                    ? XML.deserialize((String) row[1], CodeTemplateLibrary.class)
+                    : XML.deserialize((String) row[1], CodeTemplate.class);
+        });
+        return sql;
+    }
+
+    private Server seenBy(boolean readOnly) {
+        return readOnly && current.replica != null ? current.replica : current;
+    }
+
+    private int write(String query, Object parameters) {
+        Map<?, ?> values = (Map<?, ?>) parameters;
+        Object item = values.get(query.contains("Library") ? "library" : "codeTemplate");
+        current.table(query).put((String) values.get("id"),
+                new Object[] {values.get("revision"), XML.serialize(item)});
+        return 1;
+    }
+
+    private static Server copyOf(Server server) {
+        Server copy = new Server();
+        copy.libraries = new LinkedHashMap<>(server.libraries);
+        copy.templates = new LinkedHashMap<>(server.templates);
+        return copy;
+    }
+
+    /** Saves as the console does: every library, and only the templates that changed. */
+    private void save(Server server, List<CodeTemplateLibrary> libraries,
+            List<CodeTemplate> templates, String... removedTemplates) {
+        use(server);
+        var saved = server.controller.updateLibrariesAndTemplates(libraries, new HashSet<>(),
+                templates, new HashSet<>(List.of(removedTemplates)), ALICE, true);
+        assertTrue(saved.isLibrariesSuccess());
+        assertTrue(saved.getCodeTemplateResults().values().stream().allMatch(r -> r.isSuccess()));
+    }
+
+    private void twoLibrariesOnBothServers() throws Exception {
+        save(source, List.of(library("A", "t1", "t2"), library("B", "t3")),
+                List.of(template("t1", "one"), template("t2", "two"), template("t3", "three")));
+        merge(commit());
+        assertClean(promote(true));
+        assertEquals("{A=[t1:one, t2:two], B=[t3:three]}", state(target));
+    }
+
+    private String commit() throws Exception {
+        use(source);
+        return source.plugin.commitPending("alice", "Commit");
+    }
+
+    private String snapshot() throws Exception {
+        use(source);
+        source.plugin.triggerFullSync();
+        return inGitHash(SNAPSHOT);
+    }
+
+    private PromotionResult promote(boolean overwrite) throws Exception {
+        return promote(overwrite, false);
+    }
+
+    private PromotionResult promote(boolean overwrite, boolean dryRun) throws Exception {
+        use(target);
+        PromotionRequest request = new PromotionRequest();
+        request.setDeploy(false);
+        request.setOverwrite(overwrite);
+        request.setDryRun(dryRun);
+        return target.plugin.promote(request);
+    }
+
+    private String lastPromoted() throws Exception {
+        var field = GitSyncPlugin.class.getDeclaredField("currentProperties");
+        field.setAccessible(true);
+        return ((Properties) field.get(target.plugin))
+                .getProperty(GitSyncProperties.LAST_PROMOTED_COMMIT);
+    }
+
+    /** Returns the libraries of a server with their templates and code. */
+    private String state(Server server) throws Exception {
+        use(server);
+        Map<String, List<String>> state = new TreeMap<>();
+        for (CodeTemplateLibrary library : server.controller.getLibraries(null, true)) {
+            state.put(library.getId(), library.getCodeTemplates().stream()
+                    .map(t -> t.getId() + ":" + t.getCode()).sorted().toList());
+        }
+        return state.toString();
+    }
+
+    private static void assertClean(PromotionResult result) {
+        assertTrue(result.isSuccess(), String.valueOf(result.getErrors()));
+        assertEquals(List.of(), result.getWarnings());
+    }
+
+    private static void assertErrorsName(String text, PromotionResult result) {
+        assertFalse(result.isSuccess());
+        assertTrue(result.getErrors().stream().anyMatch(e -> e.contains(text)),
+                text + " is not in " + result.getErrors());
+    }
+
+    // -------------------------------------------------------------------
+    // Artefacts
+    // -------------------------------------------------------------------
+
+    private static CodeTemplate template(String id, String code) {
+        CodeTemplate template = new CodeTemplate(id, CodeTemplateType.FUNCTION,
+                CodeTemplateContextSet.getConnectorContextSet(), code);
+        template.setId(id);
+        template.setRevision(1);
+        return template;
+    }
+
+    private static CodeTemplateLibrary library(String id, String... templateIds) {
+        CodeTemplateLibrary library = new CodeTemplateLibrary();
+        library.setId(id);
+        library.setName("Library " + id);
+        library.setRevision(1);
+        for (String templateId : templateIds) {
+            library.getCodeTemplates().add(new CodeTemplate(templateId));
+        }
+        return library;
+    }
+
+    private static Channel channel(String id) {
+        Channel channel = new Channel();
+        channel.setId(id);
+        channel.setName("name " + id);
+        channel.setRevision(1);
+        channel.setSourceConnector(new Connector());
+        return channel;
+    }
+
+    private static Channel brokenChannel(String id) {
+        return mock(Channel.class, call -> switch (call.getMethod().getName()) {
+            case "getId" -> id;
+            case "getName" -> "name " + id;
+            default -> throw new IllegalStateException("cannot export");
+        });
+    }
+
+    private static ChannelGroup group(String id) {
+        ChannelGroup group = new ChannelGroup("name " + id, "");
+        group.setId(id);
+        return group;
+    }
+
+    // -------------------------------------------------------------------
+    // Git
+    // -------------------------------------------------------------------
+
+    private interface Change {
+        void apply(Path workingTree) throws Exception;
+    }
+
+    private void changeMain(Change change) throws Exception {
+        Path work = Files.createTempDirectory(root, "work-");
+        try (Git git = Git.cloneRepository().setURI(bare.toUri().toString())
+                .setDirectory(work.toFile()).call()) {
+            change.apply(work);
+            git.add().addFilepattern(".").call();
+            git.add().setUpdate(true).addFilepattern(".").call();
+            git.commit().setMessage("change").setAuthor("dev", "dev@example.com").call();
+            git.push().add("HEAD:refs/heads/main").call();
+        }
+    }
+
+    /** Points main at a commit, as a merged pull request would. */
+    private void merge(String commit) throws Exception {
+        assertNotNull(commit);
+        try (Git git = Git.open(bare.toFile())) {
+            RefUpdate update = git.getRepository().updateRef("refs/heads/main");
+            update.setNewObjectId(ObjectId.fromString(commit));
+            update.setForceUpdate(true);
+            update.update();
+        }
+    }
+
+    private String inGitHash(String revision) throws Exception {
+        try (Git git = Git.open(bare.toFile())) {
+            ObjectId id = git.getRepository().resolve(revision);
+            return id == null ? null : id.getName();
+        }
+    }
+
+    private String inGit(String revision, String file) throws Exception {
+        try (Git git = Git.open(bare.toFile())) {
+            ObjectId id = git.getRepository().resolve(revision + ":" + file);
+            assertNotNull(id, file + " is not in Git");
+            return new String(
+                    git.getRepository().open(id).getBytes(), StandardCharsets.UTF_8);
+        }
+    }
+}

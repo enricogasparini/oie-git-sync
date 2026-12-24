@@ -53,7 +53,7 @@ final class CodeTemplateContent {
                 + template.getId()
                 + " in library '"
                 + library.getName()
-                + "' has no code on this server");
+                + "' has no code on this server, or the server could not load it");
       }
     }
   }
@@ -61,9 +61,14 @@ final class CodeTemplateContent {
   /**
    * Returns a copy of the library with the content of its templates as the engine holds them now,
    * in the order that the engine lists them. The engine saves new templates after their library, so
-   * a template that it does not hold yet keeps only its ID.
+   * a template that it does not hold yet keeps only its ID. The engine also leaves out a template
+   * that it fails to read, without an error.
+   *
+   * @param saved a template that was just saved, used instead of what the engine returns, because
+   *     the engine can still return the earlier code; null if there is none
    */
-  static CodeTemplateLibrary load(CodeTemplateLibrary library) throws ControllerException {
+  static CodeTemplateLibrary load(CodeTemplateLibrary library, CodeTemplate saved)
+      throws ControllerException {
     CodeTemplateLibrary loaded = library.cloneIfNeeded();
     if (loaded.getCodeTemplates().isEmpty()) {
       return loaded;
@@ -73,6 +78,9 @@ final class CodeTemplateContent {
     Map<String, CodeTemplate> held = new HashMap<>();
     for (CodeTemplate template : controller.getCodeTemplates(null)) {
       held.put(template.getId(), template);
+    }
+    if (saved != null) {
+      held.put(saved.getId(), saved);
     }
     List<CodeTemplate> templates = new ArrayList<>();
     List<CodeTemplate> found = new ArrayList<>();
@@ -90,6 +98,39 @@ final class CodeTemplateContent {
     return loaded;
   }
 
+  /** Throws if the engine returned an older template than the pending copy already holds. */
+  static void requireCurrent(CodeTemplateLibrary loaded, List<CodeTemplate> pendingCopy) {
+    Map<String, Integer> saved = new HashMap<>();
+    for (CodeTemplate template : pendingCopy) {
+      if (hasContent(template)) {
+        saved.put(template.getId(), template.getRevision());
+      }
+    }
+    for (CodeTemplate template : loaded.getCodeTemplates()) {
+      if (isOlder(template.getRevision(), saved.get(template.getId()))) {
+        throw new IllegalStateException(
+            "This server returned an older version of code template "
+                + template.getId()
+                + " than the one saved");
+      }
+    }
+  }
+
+  static boolean isOlder(Integer revision, Integer than) {
+    return revision != null && than != null && revision < than;
+  }
+
+  /** Returns the IDs of the templates that the library lists. */
+  static Set<String> listedIds(CodeTemplateLibrary library) {
+    Set<String> ids = new HashSet<>();
+    if (library.getCodeTemplates() != null) {
+      for (CodeTemplate template : library.getCodeTemplates()) {
+        ids.add(template.getId());
+      }
+    }
+    return ids;
+  }
+
   /**
    * Returns true if the folder holds a library and the full content of exactly the templates that
    * the library lists.
@@ -104,10 +145,6 @@ final class CodeTemplateContent {
           ObjectXMLSerializer.getInstance()
               .deserialize(
                   Files.readString(libraryXml, StandardCharsets.UTF_8), CodeTemplateLibrary.class);
-      Set<String> listed = new HashSet<>();
-      for (CodeTemplate template : library.getCodeTemplates()) {
-        listed.add(template.getId());
-      }
       Set<String> full = new HashSet<>();
       for (CodeTemplate template : readTemplates(libraryDir)) {
         if (!hasContent(template)) {
@@ -115,7 +152,7 @@ final class CodeTemplateContent {
         }
         full.add(template.getId());
       }
-      return full.equals(listed);
+      return full.equals(listedIds(library));
     } catch (Exception e) {
       logger.debug("Could not read the code template library in {}", libraryDir, e);
       return false;

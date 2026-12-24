@@ -27,6 +27,7 @@ import com.mirth.connect.model.User;
 import com.mirth.connect.model.codetemplates.CodeTemplate;
 import com.mirth.connect.model.codetemplates.CodeTemplateContextSet;
 import com.mirth.connect.model.codetemplates.CodeTemplateLibrary;
+import com.mirth.connect.model.codetemplates.CodeTemplateLibrarySaveResult;
 import com.mirth.connect.model.codetemplates.CodeTemplateProperties.CodeTemplateType;
 import com.mirth.connect.model.converters.ObjectXMLSerializer;
 import com.mirth.connect.plugins.gitsync.model.PendingChange;
@@ -313,7 +314,7 @@ class CodeTemplateContentTest {
             storedTemplates.put("t1", new CodeTemplate("t1"));
             storedLibrary("t1");
 
-            Exception e = assertThrows(IllegalStateException.class, plugin::triggerFullSync);
+            Exception e = assertThrows(java.io.IOException.class, plugin::triggerFullSync);
 
             assertTrue(e.getMessage().contains("t1"), e.getMessage());
             assertNull(commitInRemote("refs/heads/gitsync/fullsync/" + java.time.LocalDate.now()));
@@ -430,6 +431,12 @@ class CodeTemplateContentTest {
 
     private void engineWorks() throws Exception {
         Mockito.reset(controller);
+        when(controller.updateLibrariesAndTemplates(
+                any(), any(), any(), any(), any(), anyBoolean())).thenAnswer(call -> {
+                    CodeTemplateLibrarySaveResult saved = new CodeTemplateLibrarySaveResult();
+                    saved.setLibrariesSuccess(true);
+                    return saved;
+                });
         when(controller.getCodeTemplates(any())).thenAnswer(call ->
                 new ArrayList<>(storedTemplates.values().stream().map(CodeTemplate::new).toList()));
         when(controller.getCodeTemplateById(anyString())).thenAnswer(call ->
