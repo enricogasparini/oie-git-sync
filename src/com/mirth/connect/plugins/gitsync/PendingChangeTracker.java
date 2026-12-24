@@ -65,9 +65,8 @@ public class PendingChangeTracker {
   }
 
   /**
-   * Records a MODIFY change for the given user. The caller is responsible for writing the artefact
-   * files into the user's pending directory before calling this (or it can be done together via
-   * recordModify with a writer callback).
+   * Records a MODIFY change for the given user without a copy of the artefact. A commit needs the
+   * copy, so use the variant with a writer for a real save.
    *
    * <p>Also removes any existing entry for the same artefact from other users' manifests (OIE's
    * last-save-wins semantics).
@@ -91,8 +90,16 @@ public class PendingChangeTracker {
         writeArtefact(userDir(username), change, writer);
       }
 
-      upsert(list, change);
-      saveManifest(username, list);
+      final boolean listed = upsert(list, change);
+      try {
+        saveManifest(username, list);
+      } catch (IOException e) {
+        if (!listed) {
+          // Nothing lists the new copy, and loadManifest refuses a folder with only such copies.
+          deleteUnlisted(username, change);
+        }
+        throw e;
+      }
 
       // Last, so that a write that fails leaves the other user's copy.
       removeFromAllUsers(change.getType(), change.getId(), username);
@@ -336,8 +343,8 @@ public class PendingChangeTracker {
   }
 
   /**
-   * Returns the filesystem path to a user's pending directory. The caller can write files here
-   * before calling recordModify.
+   * Returns the filesystem path to a user's pending directory. Pass a writer to recordModify to put
+   * a copy there: a copy that nothing lists stops the next commit.
    */
   public Path getUserDir(String username) {
     return userDir(username);
@@ -403,43 +410,58 @@ public class PendingChangeTracker {
   }
 
   private PendingChangeList loadManifest(String username) throws IOException {
-    Path manifestPath = userDir(username).resolve(MANIFEST_FILE);
-    if (!Files.exists(manifestPath)) {
-      return new PendingChangeList(username);
+    Path userDir = userDir(username);
+    Path manifestPath = userDir.resolve(MANIFEST_FILE);
+    PendingChangeList list = new PendingChangeList(username);
+    if (Files.exists(manifestPath)) {
+      try {
+        list = parseManifest(manifestPath);
+      } catch (IOException e) {
+        throw unusable(username, "it is damaged", e);
+      }
     }
-    PendingChangeList list;
-    try {
-      JsonNode json = MAPPER.readTree(Files.readString(manifestPath, StandardCharsets.UTF_8));
-      if (!json.path("changes").isArray()) {
-        throw new IOException("It holds no list of changes");
-      }
-      list = MAPPER.treeToValue(json, PendingChangeList.class);
-      for (PendingChange change : list.getChanges()) {
-        if (change == null
-            || change.getType() == null
-            || change.getAction() == null
-            || change.getId() == null) {
-          throw new IOException("It holds an incomplete change");
-        }
-      }
-    } catch (IOException e) {
-      // An empty list instead would let the next commit leave out these changes and then delete
-      // their copies.
-      Path folder = Path.of(PENDING_DIR, sanitiseUsername(username));
-      throw new IOException(
-          "Cannot read "
-              + folder.resolve(MANIFEST_FILE)
-              + " in the local clone, which lists the pending changes of this user. The plugin"
-              + " kept the copies beside it, but can neither commit them nor record new changes."
-              + " Restore the file from a backup, or move the folder "
-              + folder
-              + " out of the clone and use Snapshot to Git, which exports what the server holds",
-          e);
+    if (list.isEmpty() && holdsCopies(userDir)) {
+      throw unusable(username, "it is missing or lists nothing, but there are copies", null);
     }
     if (list.getUsername() == null || list.getUsername().isBlank()) {
       list.setUsername(username);
     }
     return list;
+  }
+
+  private static PendingChangeList parseManifest(Path manifestPath) throws IOException {
+    JsonNode json = MAPPER.readTree(Files.readString(manifestPath, StandardCharsets.UTF_8));
+    if (!json.path("changes").isArray()) {
+      throw new IOException("It holds no list of changes");
+    }
+    PendingChangeList list = MAPPER.treeToValue(json, PendingChangeList.class);
+    for (PendingChange change : list.getChanges()) {
+      if (change == null
+          || change.getType() == null
+          || change.getAction() == null
+          || change.getId() == null) {
+        throw new IOException("It holds an incomplete change");
+      }
+    }
+    return list;
+  }
+
+  /**
+   * Explains that the manifest cannot be used. An empty list instead would let the next commit
+   * leave out these changes and then delete their copies.
+   */
+  private static IOException unusable(String username, String reason, IOException cause) {
+    Path folder = Path.of(PENDING_DIR, sanitiseUsername(username));
+    return new IOException(
+        "Cannot use "
+            + folder.resolve(MANIFEST_FILE)
+            + " in the local clone, which lists the pending changes of this user: "
+            + reason
+            + ". The plugin kept the copies beside it, but can neither commit them nor record new"
+            + " changes. Restore the file from a backup, or move the folder "
+            + folder
+            + " out of the clone and use Snapshot to Git, which exports what the server holds",
+        cause);
   }
 
   private void saveManifest(String username, PendingChangeList list) throws IOException {
@@ -458,10 +480,33 @@ public class PendingChangeTracker {
     Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
   }
 
-  private void upsert(PendingChangeList list, PendingChange change) {
-    list.getChanges()
-        .removeIf(c -> c.getType() == change.getType() && change.getId().equals(c.getId()));
+  /** Returns true if the list already had a change of the same artefact. */
+  private boolean upsert(PendingChangeList list, PendingChange change) {
+    boolean listed =
+        list.getChanges()
+            .removeIf(c -> c.getType() == change.getType() && change.getId().equals(c.getId()));
     list.getChanges().add(change);
+    return listed;
+  }
+
+  private void deleteUnlisted(String username, PendingChange change) throws IOException {
+    FileUtils.deleteRecursivelyQuietly(
+        artefactDir(userDir(username), change.getType(), change.getId()));
+  }
+
+  /** Returns true if the folder holds a file of any pending copy. */
+  private static boolean holdsCopies(Path userDir) throws IOException {
+    for (String copies : List.of("channels", "code-templates")) {
+      Path folder = userDir.resolve(copies);
+      if (Files.isDirectory(folder)) {
+        try (Stream<Path> files = Files.walk(folder)) {
+          if (files.anyMatch(Files::isRegularFile)) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
   }
 
   private void removeFromAllUsers(Type type, String id, String exceptUsername) throws IOException {

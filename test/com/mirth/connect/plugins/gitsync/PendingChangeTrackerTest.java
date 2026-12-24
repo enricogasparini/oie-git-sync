@@ -296,6 +296,62 @@ class PendingChangeTrackerTest {
             assertTrue(tracker.getPending("alice").isEmpty());
         }
 
+        @ParameterizedTest
+        @ValueSource(strings = {"", "{\"changes\":[]}"})
+        void copiesThatNothingListsAreReportedAndKept(String manifestText) throws Exception {
+            saveChannel("alice", "ch-1", "<one/>");
+            Path manifest = repoRoot.resolve(".gitsync-pending/alice/manifest.json");
+            Files.delete(manifest);
+            if (!manifestText.isEmpty()) {
+                Files.writeString(manifest, manifestText);
+            }
+
+            IOException unlisted =
+                    assertThrows(IOException.class, () -> tracker.getPending("alice"));
+            assertTrue(unlisted.getMessage().contains("missing or lists nothing"),
+                    unlisted.getMessage());
+            assertThrows(IOException.class, () -> saveChannel("alice", "ch-2", "<two/>"));
+            assertEquals("<one/>", copy("alice", "ch-1"));
+            tracker.clearPending("alice");
+            saveChannel("alice", "ch-2", "<two/>");
+            assertEquals(1, tracker.getPending("alice").size());
+        }
+
+        @Test
+        void anEmptyListIsNormalOnceItsCopiesAreGone() throws Exception {
+            saveChannel("alice", "ch-1", "<one/>");
+            saveChannel("bob", "ch-1", "<bob/>");
+            assertTrue(tracker.getPending("alice").isEmpty());
+            assertTrue(Files.exists(repoRoot.resolve(".gitsync-pending/alice/manifest.json")));
+            saveChannel("alice", "ch-2", "<two/>");
+            tracker.recordDelete("alice", PendingChange.Type.CHANNEL, "ch-2", "C", false);
+            assertTrue(tracker.getPending("alice").isEmpty());
+            saveChannel("alice", "ch-3", "<three/>");
+            tracker.clearPending("alice", List.copyOf(tracker.getPending("alice").getChanges()));
+            assertTrue(tracker.getPending("alice").isEmpty());
+            saveChannel("alice", "ch-4", "<four/>");
+            tracker.clearPending("alice");
+            saveChannel("alice", "ch-5", "<five/>");
+            assertEquals(1, tracker.getPending("alice").size());
+        }
+
+        @Test
+        void aFirstSaveThatCannotWriteTheManifestDoesNotStopTheNextOne() throws Exception {
+            // A folder in the place of the temporary file makes the write fail.
+            Path obstacle = repoRoot.resolve(".gitsync-pending/alice/manifest.json.tmp");
+            Files.createDirectories(obstacle);
+            assertThrows(IOException.class, () -> saveChannel("alice", "ch-1", "<one/>"));
+            Files.delete(obstacle);
+            assertTrue(tracker.getPending("alice").isEmpty());
+            saveChannel("alice", "ch-2", "<two/>");
+
+            Files.createDirectories(obstacle);
+            assertThrows(IOException.class, () -> saveChannel("alice", "ch-2", "<new/>"));
+            Files.delete(obstacle);
+            assertEquals("<new/>", copy("alice", "ch-2"));
+            assertEquals(1, tracker.getPending("alice").size());
+        }
+
         private void saveChannel(String user, String id, String text) throws Exception {
             tracker.recordModify(user, modifyChannel(id, "C", 1), dir -> {
                 Files.createDirectories(dir.resolve("channels/" + id));

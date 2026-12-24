@@ -134,9 +134,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or if it has a channel or library whose deletion is pending.
 - A commit now takes the code of a library as the server holds it when the commit
   copies it. Before, it could miss a change made while it waited for Git.
-- If the plugin cannot read a user's list of pending changes, it now refuses that
-  user's commits, and keeps the copies of the channels and libraries. Before, it
-  took the list as empty, and the next commit deleted the copies.
+- If the plugin cannot read a user's list of pending changes, or the list is
+  missing or empty beside copies of changes, it now refuses that user's commits
+  and keeps the copies. Before, the next commit deleted them.
 - A status request that waits while a clone starts now answers without waiting for
   the clone.
 - A commit now checks that it is on the branch that reached the remote. Before,
