@@ -14,7 +14,7 @@ This page lists the facts about the plugin for the Open Integration Engine (OIE)
 | Enable Git Sync | `enabled` | `false` |
 | Node Role | `nodeRole` | `BOTH`. The plugin refuses a save with any role other than `CONTRIBUTOR`, `RECEIVER` or `BOTH` |
 | Environment Name | `environmentName` | `dev` |
-| Local Repo Path | `repoPath` | `appdata/git-sync-repo` |
+| Local Repo Path | `repoPath` | `appdata/git-sync-repo`. Give each server [a folder of its own](#use-a-folder-of-its-own-for-the-clone) |
 | Remote URL | `remoteUrl` | Blank, which keeps the repository local. Do not put a user name or token in the URL |
 | Base Branch | `branch` | `main` |
 | Push to remote after each commit | `pushEnabled` | `true` |
@@ -44,6 +44,12 @@ This page lists the facts about the plugin for the Open Integration Engine (OIE)
 | `{branch}` | Base Branch |
 
 The last four settings (Channels, Code Templates, Global Scripts and Channel Groups) control what this node exports. Imports ignore them. Channel Groups also needs Channels turned on, and a snapshot always includes the configuration map template.
+
+### Use a folder of its own for the clone
+
+**The plugin takes over the folder in Local Repo Path, so never name one that anything else uses.** If the folder already holds a Git repository, even one of another project, a save changes that repository's remote to **Remote URL**. The next Git operation then replaces its tracked files, and work that nobody committed is lost.
+
+When the plugin opens the folder, it also deletes each Git lock file that is older than the start of this server. It cannot tell whether another program or a second server still holds that lock.
 
 ## Properties the panel does not show
 
