@@ -29,7 +29,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Importing such a file removed the code from the target server. Snapshots were
   not affected. If anyone has committed a library with an earlier version, take
   a full snapshot after you upgrade, on the server that holds the correct code,
-  and merge it into the base branch.
+  and merge it into the base branch. The [upgrade guide](docs/upgrading.md) says
+  how to check your files and repair them.
 - An edit to the code of a template now becomes a pending change of its library.
   Before, the plugin missed it unless the library changed too.
 - If the plugin cannot load the code of a template, it reports the failure and

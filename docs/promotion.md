@@ -33,6 +33,10 @@ curl -X POST https://prod-oie:8443/api/extensions/gitsync/promote/preview \
   </promotionRequest>'
 ```
 
+Check `<warnings>` in the response too. It names each code template that has no code in Git, which a promotion skips, leaving any copy on the target as it is.
+
+These warnings do not make a promotion fail. Before you promote again, [repair the files in Git](upgrading.md#repair-git-and-the-targets).
+
 ## Promote
 
 This call imports the changes and deploys the channels:

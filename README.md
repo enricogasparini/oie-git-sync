@@ -32,6 +32,7 @@ A **sole developer** writes and maintains this plugin, and publishes it mainly f
 | [Use Git Sync](docs/using-git-sync.md) | Set up a node, commit changes, import from Git, recover a node or fix a problem |
 | [Promote from a pipeline](docs/promotion.md) | Import approved changes from GitHub Actions or Azure DevOps |
 | [Reference](docs/reference.md) | Look up a setting, node role, permission, endpoint or file in the Git repository |
+| [Upgrade from 1.0.1 or earlier](docs/upgrading.md) | Upgrade the plugin, then check and repair code templates in Git |
 | [Security policy](SECURITY.md) | Report a vulnerability, or harden a deployment |
 | [Contributing](CONTRIBUTING.md) | Build and test the plugin from source |
 | [Local testing](docs/local-testing.md) | Test a build against a local OIE container |
@@ -40,6 +41,8 @@ A **sole developer** writes and maintains this plugin, and publishes it mainly f
 | [Code of conduct](CODE_OF_CONDUCT.md) | See how the project handles correspondence |
 
 ## Installation
+
+**If you run version 1.0.1 or earlier, read [the upgrade guide](docs/upgrading.md) first**, because those versions could commit code templates without their code.
 
 You need OIE 4.5.2 or later and Java 17 or later. To build the ZIP yourself, see [Building from source](CONTRIBUTING.md#building-from-source).
 
@@ -53,7 +56,7 @@ You need OIE 4.5.2 or later and Java 17 or later. To build the ZIP yourself, see
 
 ### Direction A: OIE to Git
 
-Users drive this direction. When someone saves or removes a channel or a code template library (a set of shared scripts), the plugin adds it to that user's **pending changes** and commits nothing yet.
+Users drive this direction. When someone saves or removes a channel or a code template library (a set of shared scripts), the plugin adds it to that user's **pending changes** and commits nothing yet. Saving a single code template adds its whole library.
 
 When ready, the user clicks **Commit to Git** in the admin console. All their pending changes go into one commit on their own feature branch, `gitsync/{username}/{date}` by default. The plugin then pushes the branch to the remote, such as GitHub, Azure DevOps, GitLab or Bitbucket.
 

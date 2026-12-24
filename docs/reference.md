@@ -144,7 +144,7 @@ The example leaves out some fields. Each record also has the artefact ID and typ
 | Artefact | Engine call | What happens on the target |
 |---|---|---|
 | Channels | `ChannelController.updateChannel` | Keeps the target's metadata (enabled state and pruning settings) and tags, so promoting does not re-enable a channel that someone disabled there |
-| Code template libraries | `CodeTemplateController.updateLibrariesAndTemplates` | Merges with the target's unchanged libraries, so a partial promotion never deletes them. Removes a template that a changed library no longer has in Git |
+| Code template libraries | `CodeTemplateController.updateLibrariesAndTemplates` | Merges with the target's unchanged libraries, so a partial promotion never deletes them. Removes a template that a changed library no longer has in Git. Skips a template file without code, adds a warning and keeps any copy on the target |
 | Channel groups | `ChannelController.updateChannelGroups` | Merges with the target's unchanged groups |
 | Global scripts | `ScriptController.setGlobalScripts` | Replaces all four if any changed. A script file missing from Git blanks that script |
 | Configuration map | `ConfigurationController.setConfigurationProperties` | Adds new keys with empty values and the template's comments. Never overwrites an existing value |
@@ -166,7 +166,7 @@ channels/
 code-templates/
   {library-id}/
     library.xml              # Library metadata (channel ID refs, no template bodies)
-    {template-id}.xml        # Individual code template
+    {template-id}.xml        # Whole code template, with its name and code
 
 global-scripts/
   deploy.js                  # Global deploy script

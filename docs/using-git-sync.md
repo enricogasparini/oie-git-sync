@@ -52,7 +52,7 @@ After you save, refresh the panel. The status bar shows **Active** once the plug
 
 ## Commit your changes
 
-1. Save your channels and code template libraries as usual. The status bar counts pending changes across all users.
+1. Save your channels, code templates and libraries as usual. Saving a code template adds its whole library to your pending changes. The status bar counts pending changes across all users.
 2. Click **Commit to Git**. The dialog lists your own pending changes.
 3. Enter a commit message, or leave it blank for a generated one such as `[dev] alice: 2 channels`.
 4. Click **Commit**.
@@ -82,7 +82,7 @@ The plugin never merges. With push on, it compares the local branch with the rem
 
 ### Share a branch between servers
 
-**If two servers change the same channel on one branch, the later commit replaces the earlier version of that channel.** The plugin does not combine the two or warn you. The earlier version stays in the branch history, but the pull request shows only the final result.
+**If two servers change the same channel or code template library on one branch, the later commit replaces the whole of the earlier version.** The plugin does not combine the two or warn you. The earlier version stays in the branch history, but the pull request shows only the final result.
 
 Servers share a branch when the pattern gives both the same name, such as when one user commits from two servers on the same day. To keep them apart, give each server its own Environment Name and add `{environment}` to **Branch Pattern**. The same applies to `driftBranchPattern`.
 
@@ -92,14 +92,14 @@ Snapshots ignore the pattern. Every server that takes one on the same day uses t
 
 Click **Snapshot to Git** to fill a new Git repository, or to capture the current state of OIE. The base branch must already have a commit, such as one that adds a README. The export goes to `gitsync/fullsync/{date}`.
 
-A snapshot also removes from that branch any channel, library, group or script that OIE no longer has.
+A snapshot also removes from that branch any channel, library, group or script that OIE no longer has. It stops, and exports nothing, if the server cannot load its code templates or holds one without code.
 
 ## Import from Git
 
 1. Click **Import from Git**. The plugin fetches the base branch and lists what would change.
 2. Review the preview. `REMOVE` means that Git no longer has the artefact, so the import deletes it from this node.
 3. Tick **Deploy channels after import** if you want the plugin to deploy them.
-4. Click **Apply**. The import overwrites any local edits to the listed items.
+4. Click **Apply**. The import overwrites any local edits to the listed items. The import skips any code template that has no code in Git, and warns you in the result but not in the preview.
 5. Set a value for any new configuration map keys, which arrive empty.
 
 ## Exclude channels from Git
@@ -145,7 +145,11 @@ The node role must be `BOTH` or `CONTRIBUTOR`, because a `RECEIVER` node records
 | `Remote did not accept` | The remote rejected the push. Look for branch protection rules on the remote, then commit again |
 | `has commits that never reached the remote, and the remote branch has changed since` | Run the `git branch -m` command from the message in the local clone, then commit again. The renamed branch keeps the old commits |
 | `could not be undone` | The push failed and its commit is still on the local branch. The next commit to that branch publishes it, **even if you discard the pending changes** |
-| `is damaged` | Git data is missing from the local branch. Run the `git update-ref -d` command from the message, then commit again. This deletes the local branch, with any commits that never reached the remote |
+| `is damaged` | Git data is missing from the local branch. **First copy the local clone**, because commits made with push off may exist only on that branch. Then run the `git update-ref -d` command from the message, which deletes the branch, and commit again |
+| `Cannot commit code template library` | The pending copy lacks template code, and the plugin could not load it from OIE. Save the library again and retry, or discard your pending changes |
+| `was saved during the commit` | Someone saved the library while the commit ran. Commit again |
+| `has no code on this server` | OIE holds a template with an ID but no code, so the snapshot or commit stops. Restore the code of that template on this server, then try again |
+| `has no code in Git` | The import skipped that template and left any copy on this server as it is. [Repair the file in Git](upgrading.md#repair-git-and-the-targets), then import again |
 | `Cannot commit to the base branch` | Push is off and the branch pattern gives the base branch. Change the pattern or turn push on |
 | `has no remote called` | Someone removed or renamed the remote in the local clone. Save the settings again, which adds it back |
 | A promotion returns 403 and the server log says it could not decrypt the API key | [Set the `apiKey` property](reference.md#properties-the-panel-does-not-show) again |
