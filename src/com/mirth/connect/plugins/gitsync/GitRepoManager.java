@@ -4,12 +4,16 @@
 
 package com.mirth.connect.plugins.gitsync;
 
+import com.mirth.connect.plugins.gitsync.model.UnpushedBranch;
 import java.io.File;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -39,6 +43,7 @@ import org.eclipse.jgit.transport.RemoteRefUpdate;
 import org.eclipse.jgit.transport.URIish;
 import org.eclipse.jgit.transport.UsernamePasswordCredentialsProvider;
 import org.eclipse.jgit.treewalk.CanonicalTreeParser;
+import org.eclipse.jgit.treewalk.TreeWalk;
 
 /**
  * Manages the local Git repository lifecycle and operations.
@@ -878,6 +883,91 @@ public class GitRepoManager {
       return getLatestCommitHash();
     } finally {
       gitLock.unlock();
+    }
+  }
+
+  /**
+   * Returns the content of a file as it was in a commit, or null if the commit does not have it.
+   * Throws if the clone does not have the commit.
+   */
+  public String readFile(String commitHash, String path) throws IOException {
+    gitLock.lock();
+    try {
+      Repository repo = git.getRepository();
+      try (RevWalk walk = new RevWalk(repo)) {
+        RevCommit commit = walk.parseCommit(ObjectId.fromString(commitHash));
+        try (TreeWalk file = TreeWalk.forPath(repo, path, commit.getTree())) {
+          return file == null
+              ? null
+              : new String(repo.open(file.getObjectId(0)).getBytes(), StandardCharsets.UTF_8);
+        }
+      }
+    } finally {
+      gitLock.unlock();
+    }
+  }
+
+  /**
+   * Returns the local branches with commits that the clone has no record of on the remote. Reads
+   * the clone only, so it knows what the remote held at the last fetch or push. Returns none if
+   * there is no remote.
+   */
+  public List<UnpushedBranch> getUnpushedBranches() throws IOException {
+    gitLock.lock();
+    try {
+      List<UnpushedBranch> unpushed = new ArrayList<>();
+      if (!hasRemote()) {
+        return unpushed;
+      }
+      Repository repo = git.getRepository();
+      List<Ref> locals = repo.getRefDatabase().getRefsByPrefix("refs/heads/");
+      Set<ObjectId> onRemote = new HashSet<>();
+      for (Ref tracking :
+          repo.getRefDatabase().getRefsByPrefix("refs/remotes/" + remoteName + "/")) {
+        onRemote.add(tracking.getObjectId());
+      }
+      for (Ref local : locals) {
+        // Covers a branch that was merged by squash and then deleted on the remote.
+        onRemote.add(pushedTip(local.getName().substring("refs/heads/".length())));
+      }
+      for (Ref local : locals) {
+        String name = local.getName().substring("refs/heads/".length());
+        try {
+          int commits =
+              local.getObjectId().equals(startTip(name))
+                  ? 0
+                  : countCommits(local.getObjectId(), onRemote);
+          if (commits > 0) {
+            unpushed.add(new UnpushedBranch(name, commits));
+          }
+        } catch (IOException e) {
+          logger.warn("Could not read local branch {}: {}", name, e.getMessage());
+          unpushed.add(new UnpushedBranch(name, null));
+        }
+      }
+      return unpushed;
+    } finally {
+      gitLock.unlock();
+    }
+  }
+
+  /** Counts the commits that a tip has and none of the other tips have. */
+  private int countCommits(ObjectId tip, Set<ObjectId> others) throws IOException {
+    Repository repo = git.getRepository();
+    try (RevWalk walk = new RevWalk(repo)) {
+      walk.setRetainBody(false);
+      walk.markStart(walk.parseCommit(tip));
+      for (ObjectId other : others) {
+        // A record of a commit that the clone does not have proves nothing, so ignore it.
+        if (other != null && repo.getObjectDatabase().has(other)) {
+          walk.markUninteresting(walk.parseCommit(other));
+        }
+      }
+      int count = 0;
+      while (walk.next() != null) {
+        count++;
+      }
+      return count;
     }
   }
 

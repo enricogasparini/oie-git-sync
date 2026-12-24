@@ -15,6 +15,8 @@ public class GitSyncStatus implements Serializable {
 
   private static final long serialVersionUID = 1L;
 
+  private static final int MAX_NAMED_BRANCHES = 10;
+
   private boolean enabled;
   private boolean repoInitialised;
   private String branch;
@@ -28,6 +30,7 @@ public class GitSyncStatus implements Serializable {
   private String nodeRole;
   private int pendingChangeCount;
   private List<SyncRecord> recentRecords = new ArrayList<>();
+  private List<UnpushedBranch> unpushedBranches = new ArrayList<>();
 
   public boolean isEnabled() {
     return enabled;
@@ -131,6 +134,36 @@ public class GitSyncStatus implements Serializable {
 
   public void setRecentRecords(List<SyncRecord> recentRecords) {
     this.recentRecords = recentRecords;
+  }
+
+  /** Returns the branches with commits that never reached the remote. Never null. */
+  public List<UnpushedBranch> getUnpushedBranches() {
+    // An older server leaves the field out, and XStream does not run the initialiser.
+    return unpushedBranches == null ? new ArrayList<>() : unpushedBranches;
+  }
+
+  public void setUnpushedBranches(List<UnpushedBranch> unpushedBranches) {
+    this.unpushedBranches = unpushedBranches;
+  }
+
+  /** Describes the commits that never reached the remote, or returns an empty string. */
+  public String unpushedWarning() {
+    List<UnpushedBranch> branches = getUnpushedBranches();
+    if (branches.isEmpty()) {
+      return "";
+    }
+    StringBuilder text =
+        new StringBuilder("The local clone has commits that it has no record of on the remote: ");
+    for (int i = 0; i < branches.size() && i < MAX_NAMED_BRANCHES; i++) {
+      text.append(i == 0 ? "" : ", ").append(branches.get(i));
+    }
+    if (branches.size() > MAX_NAMED_BRANCHES) {
+      text.append(" and ").append(branches.size() - MAX_NAMED_BRANCHES).append(" more");
+    }
+    return text.append(
+            ". Turning push on does not send them all: each commit sends only the branch it goes"
+                + " to. Push the others from the clone with Git.")
+        .toString();
   }
 
   public void recordSuccess(String commitHash) {

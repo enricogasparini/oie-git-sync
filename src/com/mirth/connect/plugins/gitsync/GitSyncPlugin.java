@@ -31,6 +31,7 @@ import com.mirth.connect.plugins.gitsync.model.PromotionResult;
 import com.mirth.connect.plugins.gitsync.model.SyncRecord;
 import com.mirth.connect.plugins.gitsync.model.SyncRecord.Action;
 import com.mirth.connect.plugins.gitsync.model.SyncRecord.ArtifactType;
+import com.mirth.connect.plugins.gitsync.model.UnpushedBranch;
 import com.mirth.connect.server.controllers.ChannelController;
 import com.mirth.connect.server.controllers.CodeTemplateController;
 import com.mirth.connect.server.controllers.ConfigurationController;
@@ -54,6 +55,7 @@ import java.util.Properties;
 import java.util.Set;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.eclipse.jgit.lib.ObjectId;
 
 /**
  * Main plugin class implementing ServicePlugin (lifecycle/configuration), ChannelPlugin
@@ -159,6 +161,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
                 PromotionRequest.class,
                 PromotionResult.class,
                 SyncRecord.class,
+                UnpushedBranch.class,
               });
     } catch (Exception e) {
       logger.warn("Failed to register XStream aliases — XML may use fully-qualified names", e);
@@ -195,6 +198,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
 
   @Override
   public void update(Properties properties) {
+    boolean couldPush = currentProperties != null && GitSyncProperties.pushes(currentProperties);
     if (repoManager != null) {
       repoManager.close();
     }
@@ -205,6 +209,12 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
 
     if (enabled) {
       start();
+      if (!couldPush && GitSyncProperties.pushes(sanitised)) {
+        String warning = getStatus().unpushedWarning();
+        if (!warning.isEmpty()) {
+          logger.warn(LogSanitiser.clean(warning));
+        }
+      }
     }
 
     // Persist the sanitised (encrypted credential, preserved-on-blank) properties
@@ -534,6 +544,13 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       } catch (Exception e) {
         logger.debug("Could not get current branch", e);
       }
+      try {
+        status.setUnpushedBranches(repoManager.getUnpushedBranches());
+      } catch (Exception e) {
+        logger.warn("Could not look for commits that were never pushed", e);
+      }
+    } else {
+      status.setUnpushedBranches(new ArrayList<>());
     }
 
     // Total pending changes across all users
@@ -1086,7 +1103,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
             : currentProperties.getProperty(GitSyncProperties.LAST_PROMOTED_COMMIT, "");
 
     PromotionService svc = new PromotionService(repoManager, serializer);
-    PromotionResult result = svc.promote(request, lastPromoted);
+    PromotionResult result = svc.promote(request, lastPromoted, importedCommits());
 
     // Persist the promoted commit for the next incremental diff — but only when every artefact
     // imported cleanly. Advancing past a partial failure would drop the failed artefacts out of
@@ -1097,6 +1114,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       logger.warn(
           "Promotion completed with errors - lastPromotedCommit not advanced; "
               + "failed artefacts will be retried on the next promotion");
+      recordPartImport(result.getCommitHash());
     }
 
     // Audit log
@@ -1113,17 +1131,49 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     return result;
   }
 
+  /** Returns the last commit that imported cleanly, then each one since whose import had errors. */
+  private List<String> importedCommits() {
+    List<String> commits = new ArrayList<>();
+    for (String key :
+        List.of(
+            GitSyncProperties.LAST_PROMOTED_COMMIT, GitSyncProperties.PARTLY_IMPORTED_COMMITS)) {
+      for (String commit : currentProperties.getProperty(key, "").split(",")) {
+        if (ObjectId.isId(commit.trim())) {
+          commits.add(commit.trim());
+        }
+      }
+    }
+    return commits;
+  }
+
+  private void recordPartImport(String commitHash) {
+    if (commitHash != null && !importedCommits().contains(commitHash)) {
+      String earlier = currentProperties.getProperty(GitSyncProperties.PARTLY_IMPORTED_COMMITS, "");
+      persistImportState(
+          GitSyncProperties.PARTLY_IMPORTED_COMMITS,
+          earlier.isBlank() ? commitHash : earlier + "," + commitHash);
+    }
+  }
+
   private void persistLastPromotedCommit(String commitHash) {
+    persistImportState(GitSyncProperties.LAST_PROMOTED_COMMIT, commitHash);
+  }
+
+  private void persistImportState(String key, String value) {
     try {
       Properties props = new Properties();
       props.putAll(currentProperties);
-      props.setProperty(GitSyncProperties.LAST_PROMOTED_COMMIT, commitHash);
+      if (key.equals(GitSyncProperties.LAST_PROMOTED_COMMIT)) {
+        // A clean import covers what the earlier ones left undone.
+        props.remove(GitSyncProperties.PARTLY_IMPORTED_COMMITS);
+      }
+      props.setProperty(key, value);
       currentProperties = props;
       ControllerFactory.getFactory()
           .createExtensionController()
           .setPluginProperties(PLUGIN_POINT, props);
     } catch (Exception e) {
-      logger.warn("Failed to persist lastPromotedCommit", e);
+      logger.warn("Failed to persist {}", key, e);
     }
   }
 

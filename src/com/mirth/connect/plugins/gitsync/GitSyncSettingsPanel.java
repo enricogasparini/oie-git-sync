@@ -66,6 +66,10 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
   private JLabel syncCountLabel;
   private JLabel errorCountLabel;
   private JLabel pendingCountLabel;
+  private JTextArea unpushedText;
+
+  /** True if the server had Git Sync and push on at the last refresh or save. */
+  private boolean serverPushes;
 
   // General
   private JCheckBox enabledCheckBox;
@@ -195,6 +199,7 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
               Properties properties = get();
               if (properties != null) {
                 setProperties(properties);
+                serverPushes = GitSyncProperties.pushes(properties);
               }
               if (syncStatus != null) {
                 updateStatusBar(syncStatus);
@@ -222,12 +227,22 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
 
     SwingWorker<Void, Void> worker =
         new SwingWorker<Void, Void>() {
+          private boolean saved;
+          private GitSyncStatus syncStatus;
+
           @Override
           public Void doInBackground() {
             try {
               plugin.setPropertiesToServer(propertiesToSave);
+              saved = true;
             } catch (Exception e) {
               parent.alertThrowable(parent, e);
+              return null;
+            }
+            try {
+              syncStatus = parent.mirthClient.getServlet(GitSyncServletInterface.class).getStatus();
+            } catch (Exception e) {
+              syncStatus = null;
             }
             return null;
           }
@@ -236,6 +251,18 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
           public void done() {
             setSaveEnabled(false);
             parent.stopWorking(workingId);
+            if (!saved) {
+              return;
+            }
+            boolean pushed = serverPushes;
+            serverPushes = GitSyncProperties.pushes(propertiesToSave);
+            if (syncStatus != null) {
+              updateStatusBar(syncStatus);
+            }
+            String warning = pushWarning(pushed, serverPushes, syncStatus);
+            if (!warning.isEmpty()) {
+              parent.alertWarning(parent, warning);
+            }
           }
         };
     worker.execute();
@@ -754,6 +781,19 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     worker.execute();
   }
 
+  // --- Commits that were never pushed ---
+
+  /** Returns what to tell someone who has just saved the settings, or an empty string. */
+  static String pushWarning(boolean pushedBefore, boolean pushesNow, GitSyncStatus status) {
+    if (pushedBefore || !pushesNow) {
+      return "";
+    }
+    return status == null
+        ? "Push is on, but the panel could not check the local clone for commits that were never"
+            + " pushed. Refresh to check again."
+        : status.unpushedWarning();
+  }
+
   // --- Status bar ---
 
   private void updateStatusBar(GitSyncStatus status) {
@@ -779,6 +819,9 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
 
     pendingCountLabel.setText(String.valueOf(status.getPendingChangeCount()));
     pendingCountLabel.setForeground(status.getPendingChangeCount() > 0 ? STATUS_ERROR : STATUS_OK);
+
+    unpushedText.setText(status.unpushedWarning());
+    unpushedText.setVisible(!unpushedText.getText().isEmpty());
   }
 
   // --- Sync log table ---
@@ -972,6 +1015,13 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     errorCountLabel = new JLabel("0");
     pendingCountLabel = new JLabel("0");
     pendingCountLabel.setFont(pendingCountLabel.getFont().deriveFont(Font.BOLD));
+    unpushedText = new JTextArea();
+    unpushedText.setEditable(false);
+    unpushedText.setLineWrap(true);
+    unpushedText.setWrapStyleWord(true);
+    unpushedText.setOpaque(false);
+    unpushedText.setForeground(STATUS_ERROR);
+    unpushedText.setVisible(false);
 
     // General
     enabledCheckBox = new JCheckBox("Enable Git Sync");
@@ -1118,7 +1168,8 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     statusPanel.add(new JLabel("Errors:"));
     statusPanel.add(errorCountLabel, "w 40!");
 
-    add(statusPanel, "span 2, growx, wrap para");
+    add(statusPanel, "span 2, growx, wrap");
+    add(unpushedText, "span 2, growx, wmin 0, wrap para");
 
     // General section
     add(enabledCheckBox, "span 2, left, wrap");

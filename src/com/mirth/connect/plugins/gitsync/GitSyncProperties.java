@@ -4,6 +4,8 @@
 
 package com.mirth.connect.plugins.gitsync;
 
+import java.util.Properties;
+
 /**
  * Keys used for the plugin's persisted properties (OIE extension properties).
  *
@@ -53,6 +55,15 @@ public final class GitSyncProperties {
 
   // Internal state
   public static final String LAST_PROMOTED_COMMIT = "lastPromotedCommit";
+
+  /** Commits whose import had errors since the last clean one, separated by commas. */
+  public static final String PARTLY_IMPORTED_COMMITS = "partlyImportedCommits";
+
+  /** Returns true if these properties turn both Git Sync and push on. */
+  public static boolean pushes(Properties properties) {
+    return Boolean.parseBoolean(properties.getProperty(ENABLED, "false"))
+        && Boolean.parseBoolean(properties.getProperty(PUSH_ENABLED, "true"));
+  }
 
   // Defaults
   public static final String DEFAULT_REPO_PATH = "appdata/git-sync-repo";

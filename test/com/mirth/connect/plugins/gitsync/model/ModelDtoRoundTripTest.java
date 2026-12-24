@@ -11,9 +11,12 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+
+import com.thoughtworks.xstream.XStream;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -310,6 +313,33 @@ class ModelDtoRoundTripTest {
                     () -> assertEquals(7, c.getRevision()),
                     () -> assertNotNull(c.getRecordedAt()),
                     () -> assertEquals("CHANNEL:ch-1", c.getKey()));
+        }
+
+        @Test
+        void unpushedBranchesSurviveXmlAndAnOlderServer() {
+            XStream xml = new XStream();
+            xml.allowTypesByWildcard(new String[] {"com.mirth.connect.plugins.gitsync.**"});
+            xml.processAnnotations(new Class<?>[] {GitSyncStatus.class, UnpushedBranch.class});
+            GitSyncStatus status = new GitSyncStatus();
+            List<UnpushedBranch> branches = new ArrayList<>();
+            for (int i = 1; i <= 12; i++) {
+                UnpushedBranch branch = new UnpushedBranch();
+                branch.setName("b" + i);
+                branch.setCommits(i);
+                branches.add(branch);
+            }
+            status.setUnpushedBranches(branches);
+            String text = xml.toXML(status);
+            assertTrue(text.contains("<unpushedBranch>"), text);
+
+            GitSyncStatus read = (GitSyncStatus) xml.fromXML(text);
+            assertEquals("b1", read.getUnpushedBranches().get(0).getName());
+            assertEquals(1, read.getUnpushedBranches().get(0).getCommits());
+            assertTrue(read.unpushedWarning().contains("b1 (1 commit), b2 (2 commits)"));
+            assertTrue(read.unpushedWarning().contains("b10 (10 commits) and 2 more."));
+
+            GitSyncStatus older = (GitSyncStatus) xml.fromXML("<gitSyncStatus/>");
+            assertEquals("", older.unpushedWarning());
         }
 
         @Test
