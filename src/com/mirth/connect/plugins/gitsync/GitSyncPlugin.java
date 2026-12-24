@@ -369,10 +369,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
 
   @Override
   public void save(Channel channel, ServerEventContext context) {
-    if (!enabled || !syncChannels || SyncGuard.isSuppressed() || !isContributor()) {
-      return;
-    }
-    if (isIgnored(channel.getId())) {
+    if (!enabled || SyncGuard.isSuppressed() || !recordsSavesOf(channel.getId())) {
       return;
     }
 
@@ -908,13 +905,13 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
   private String commit(String username, String customMessage, String trailer) throws Exception {
     openRepository();
 
-    PendingChangeList pending = takePending(username);
+    PendingCommit commit =
+        new PendingCommit(pendingTracker, username, this::recordsSavesOf, commitFailures);
+    PendingChangeList pending = commit.take();
     if (pending.isEmpty()) {
       logger.info("No pending changes for user {}", LogSanitiser.clean(username));
       return null;
     }
-
-    reloadPendingLibraries(username, pending);
 
     String driftPattern = currentProperties.getProperty(GitSyncProperties.DRIFT_BRANCH_PATTERN, "");
     String targetBranch =
@@ -951,67 +948,17 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
                 : buildBatchCommitMessage(username, channelCount, libraryCount))
             + trailer;
 
-    // Deletions of something that the target branch does not have
-    List<PendingChange> absent = new ArrayList<>();
-    // Changes that another user took over during this commit
-    List<PendingChange> skipped = new ArrayList<>();
-
-    // File operations callback: copy from user's pending dir into main working tree
-    GitRepoManager.FileOperationCallback fileOps =
-        (Path workingTreeRoot) -> {
-          for (PendingChange change : pending.getChanges()) {
-            if (change.getAction() == PendingChange.Action.DELETE) {
-              Path targetPath = workingTreeRoot.resolve(pathOf(change));
-              if (Files.exists(targetPath)) {
-                FileUtils.deleteRecursively(targetPath);
-              } else {
-                absent.add(change);
-              }
-            } else {
-              // Replaces the whole folder, so a template deleted from a library goes from Git too.
-              // commitToBranch stages the deletions.
-              if (!pendingTracker.copyPendingTo(
-                  username, change.getType(), change.getId(), workingTreeRoot)) {
-                if (pendingTracker.isPendingModify(username, change.getType(), change.getId())) {
-                  IOException refusal =
-                      new IOException(
-                          "Cannot commit "
-                              + describe(artifactType(change), change.getName())
-                              + ", because its pending copy is missing or incomplete. Nothing was"
-                              + " committed. Edit and save it again, or click Discard All, which"
-                              + " clears all your pending changes.");
-                  recordFailure(
-                      artifactType(change), Action.SAVE, change.getId(), change.getName(), refusal);
-                  throw refusal;
-                }
-                logger.info(
-                    "{} {} is no longer pending for this user, so the commit leaves it out",
-                    change.getType(),
-                    LogSanitiser.clean(change.getId()));
-                skipped.add(change);
-              } else if (change.getType() == PendingChange.Type.CODE_TEMPLATE_LIBRARY
-                  && !CodeTemplateContent.isComplete(
-                      workingTreeRoot.resolve("code-templates").resolve(change.getId()))) {
-                throw new IOException(
-                    "Code template library '"
-                        + change.getName()
-                        + "' was saved during the commit. Nothing was committed. Commit again.");
-              }
-            }
-          }
-        };
-
     // Resolve the OIE user to a Git author identity
     String[] author = EngineUsers.authorIdentity(username, currentProperties);
 
     String hash =
         repoManager.commitToBranch(
-            targetBranch, fileOps, pathsToAdd, pathsToRemove, message, author[0], author[1]);
+            targetBranch, commit::apply, pathsToAdd, pathsToRemove, message, author[0], author[1]);
 
     if (hash != null) {
       // Record individual sync records for each change
       for (PendingChange change : pending.getChanges()) {
-        if (skipped.contains(change)) {
+        if (commit.skipped().contains(change)) {
           continue;
         }
         Action syncAction =
@@ -1037,7 +984,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     // the Git operations were in flight are preserved for the next commit rather than wiped.
     // A deletion stays pending while another branch could still bring the artefact back.
     Map<PendingChange, List<String>> kept =
-        findUnfinishedDeletions(pending.getChanges(), absent, targetBranch);
+        findUnfinishedDeletions(pending.getChanges(), commit.absent(), targetBranch);
     pendingTracker.clearPending(
         username, pending.getChanges().stream().filter(c -> !kept.containsKey(c)).toList());
     if (!kept.isEmpty()) {
@@ -1050,32 +997,6 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     }
 
     return hash;
-  }
-
-  /** Returns a user's pending changes, or throws if a channel is no longer as they have it. */
-  private PendingChangeList takePending(String username) throws IOException {
-    try {
-      PendingChangeList pending = pendingTracker.getPending(username);
-      if (!ChannelRevisions.hasChannels(pending)) {
-        return pending;
-      }
-      List<SyncRecord> outdated;
-      ChannelController controller = ControllerFactory.getFactory().createChannelController();
-      // The engine stores a channel and calls the hooks under this lock, so no save is half done.
-      synchronized (controller) {
-        pending = pendingTracker.getPending(username);
-        outdated = ChannelRevisions.findOutdated(pending);
-      }
-      if (outdated.isEmpty()) {
-        return pending;
-      }
-      outdated.forEach(this::addLogRecord);
-      throw new IOException(ChannelRevisions.explain(outdated));
-    } catch (IOException e) {
-      status.recordFailure(e.getMessage());
-      eventLogger.logSyncFailure("Commit", "commit", e.getMessage());
-      throw e;
-    }
   }
 
   /** Returns the deletions that a merge could undo or leave out, each with its branches. */
@@ -1106,7 +1027,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
         GitSyncProperties.BRANCH, GitSyncProperties.DEFAULT_BRANCH);
   }
 
-  private static String pathOf(PendingChange change) {
+  static String pathOf(PendingChange change) {
     return switch (change.getType()) {
       case CHANNEL -> "channels/" + change.getId();
       case CODE_TEMPLATE_LIBRARY -> "code-templates/" + change.getId();
@@ -1351,78 +1272,43 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     eventLogger.logSync(name, action.name(), hash);
   }
 
-  private static ArtifactType artifactType(PendingChange change) {
+  static ArtifactType artifactType(PendingChange change) {
     return switch (change.getType()) {
       case CHANNEL -> ArtifactType.CHANNEL;
       case CODE_TEMPLATE_LIBRARY -> ArtifactType.CODE_TEMPLATE_LIBRARY;
     };
   }
 
-  private static String describe(ArtifactType type, String name) {
+  static String describe(ArtifactType type, String name) {
     return type.name().toLowerCase(Locale.ROOT).replace('_', ' ') + " '" + name + "'";
-  }
-
-  /**
-   * Loads each pending library from the engine again. A pending copy can lack the code of a new
-   * template, or hold older code, because the engine calls the save hooks before it has saved
-   * everything. An older version of the plugin wrote copies with no code at all. Refuses the commit
-   * if the engine cannot give the full library, or gives an older one than was saved.
-   */
-  private void reloadPendingLibraries(String username, PendingChangeList pending) {
-    for (PendingChange change : pending.getChanges()) {
-      if (change.getType() != PendingChange.Type.CODE_TEMPLATE_LIBRARY
-          || change.getAction() == PendingChange.Action.DELETE) {
-        continue;
-      }
-      try {
-        ArtifactSerializer.requireSafeId(change.getId());
-        CodeTemplateLibrary library =
-            ControllerFactory.getFactory()
-                .createCodeTemplateController()
-                .getLibraryById(change.getId());
-        if (library == null) {
-          throw new IllegalStateException("This server no longer has the library");
-        }
-        if (CodeTemplateContent.isOlder(library.getRevision(), change.getRevision())) {
-          throw new IllegalStateException(
-              "This server returned an older version of the library than the one saved");
-        }
-        CodeTemplateLibrary loaded = CodeTemplateContent.load(library, null);
-        CodeTemplateContent.requireCurrent(
-            loaded, pendingTracker.getPendingTemplates(username, change.getId()));
-        pendingTracker.rewriteArtefact(
-            username,
-            change,
-            userDir -> new ArtifactSerializer(userDir).serializeCodeTemplateLibrary(loaded));
-      } catch (Exception e) {
-        IllegalStateException refusal =
-            new IllegalStateException(
-                "Cannot commit code template library '"
-                    + change.getName()
-                    + "', because the plugin could not load it in full: "
-                    + e.getMessage()
-                    + ". Nothing was committed. Check the server log first: if the server could not"
-                    + " read a template, saving the library again could drop it. Otherwise save the"
-                    + " library again and retry, or discard the pending changes.",
-                e);
-        recordFailure(
-            ArtifactType.CODE_TEMPLATE_LIBRARY,
-            Action.SAVE,
-            change.getId(),
-            change.getName(),
-            refusal);
-        throw refusal;
-      }
-    }
   }
 
   private void recordFailure(
       ArtifactType type, Action action, String id, String name, Exception e) {
-    SyncRecord record = SyncRecord.failure(type, action, id, name, e.getMessage());
-    addLogRecord(record);
-    status.recordFailure(e.getMessage());
-    eventLogger.logSyncFailure(name, action.name().toLowerCase(), e.getMessage());
+    recordFailure(SyncRecord.failure(type, action, id, name, e.getMessage()));
   }
+
+  private void recordFailure(SyncRecord record) {
+    addLogRecord(record);
+    status.recordFailure(record.getError());
+    eventLogger.logSyncFailure(
+        record.getArtifactName(), record.getAction().name().toLowerCase(), record.getError());
+  }
+
+  private final PendingCommit.Failures commitFailures =
+      new PendingCommit.Failures() {
+        @Override
+        public void record(SyncRecord failure) {
+          recordFailure(failure);
+        }
+
+        @Override
+        public void refuse(String message, List<SyncRecord> causes) {
+          causes.forEach(GitSyncPlugin.this::addLogRecord);
+          status.recordFailure(message);
+          eventLogger.logSyncFailure("Commit", "commit", message);
+        }
+      };
 
   private void addLogRecord(SyncRecord record) {
     synchronized (syncLog) {
@@ -1431,6 +1317,11 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
         syncLog.removeLast();
       }
     }
+  }
+
+  /** Returns true if the settings make a save of this channel a pending change. */
+  private boolean recordsSavesOf(String channelId) {
+    return syncChannels && isContributor() && !isIgnored(channelId);
   }
 
   private boolean isIgnored(String channelId) {
