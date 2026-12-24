@@ -33,6 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the next import covers everything in it, removes nothing and gives a warning.
 - An import with `channelIds` now remembers the changed channels that it left out,
   and names them in a warning. Before, later imports skipped those changes.
+- An import with `fresh`, such as **Restore from Main**, now names what Git deleted
+  since the last import, and the next import without `fresh` removes it. Before,
+  later imports skipped those deletions.
 - An import that changes a code template library now names the deployed channels
   that still run the old code. It does not deploy them again.
 - An import now warns if it keeps a channel that differs from Git, if it skips a

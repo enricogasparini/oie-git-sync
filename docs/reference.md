@@ -129,10 +129,11 @@ The plugin keeps a list of unfinished artefacts, and an import of something else
 | On the list | Comes off the list when |
 |---|---|
 | Every channel, library, group and script that a failed import covered, including those it saved | No part of an import that covers it fails |
+| Anything that Git deleted since the last import, if the import used `fresh` | An ordinary import, without `fresh`, removes it |
 | A channel that an import kept for its local edits, and any changed channel that an import left out because of `channelIds` | An import replaces or removes it, or finds that its content now matches Git |
 | A channel saved by an import with `deploy` set to `true`, which now waits for deployment | The plugin sees that the target runs the saved version, or no longer has the channel, or will never deploy it |
 
-The next import covers the first two kinds even if Git has not changed since, so it can bring back a channel that someone has deleted from the target. It deploys the third kind only if `deploy` is `true`. Otherwise it adds a warning that names the channels still waiting.
+The next import covers all of these even if Git has not changed since, so it can bring back a channel that someone has deleted from the target. It deploys a waiting channel only if `deploy` is `true`. Otherwise it adds a warning that names the channels still waiting.
 
 The import does not replace a channel on the list if an earlier import saved it and Git has not changed it since. It keeps the target's copy, with any fix made there, and a warning names the channel if that copy differs from Git. With `fresh`, it replaces the channel.
 
@@ -155,7 +156,7 @@ The plugin asks the engine after each deployment, and again at the start of the 
 
 The plugin does not look at a finished channel again, so you can undeploy or stop it without a warning. If a waiting channel ran only between two imports, the plugin cannot know that, so the channel still waits.
 
-An import with `fresh` covers everything in the commit. Anything on the list that Git no longer has stays there for the next ordinary import to remove.
+Because `fresh` never removes anything, a warning names each deletion in Git that is still to do. The next ordinary import makes those deletions.
 
 ## Promotion response
 
