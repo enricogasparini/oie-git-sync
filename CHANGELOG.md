@@ -123,6 +123,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An import stops with an error if the configured base branch does not exist.
 
 ### Fixed
+- **A commit no longer puts an older version of a channel in Git.** Before, if the
+  plugin failed to record a save, for example because the disk was full, the next
+  commit used the copy of an earlier save and reported success. A commit now stops,
+  and keeps your changes pending, if a channel on the server is not the version in
+  your pending changes. That includes a channel that an import has replaced since.
+  The error names each channel and says what to do.
+- A commit also stops if the server no longer has a channel with a pending edit,
+  or if it has one whose deletion is pending.
 - A commit now checks that it is on the branch that reached the remote. Before,
   a tag with the same name, or another program in the clone, could leave the
   commit off the branch, and the plugin still cleared the pending changes.

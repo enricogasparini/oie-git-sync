@@ -17,7 +17,7 @@ Versions up to 1.0.1 of the plugin for the Open Integration Engine (OIE) had two
 
 3. If a script changes the settings or promotes, check it against [the new rules](#check-your-scripts).
 
-You can keep your pending changes. The new version loads each pending library from OIE again before it commits, and refuses the commit if any code is missing.
+You can keep your pending changes. The new version loads each pending library from OIE again before it commits, and refuses the commit if any code is missing. It also refuses a channel that [no longer matches the server](troubleshooting.md#pending-changes-no-longer-match-this-server).
 
 ## Change your secrets
 

@@ -1890,8 +1890,10 @@ class EngineRoundTripTest {
     @Test
     void aChannelWithoutItsPendingCopyStaysPendingUntilDiscardedOrSavedAgain() throws Exception {
         use(source);
-        source.plugin.save(channel("c1"), ALICE);
-        source.plugin.save(channel("c2"), ALICE);
+        for (String id : List.of("c1", "c2")) {
+            source.channelRows.put(id, new Object[] {1, XML.serialize(channel(id))});
+            source.plugin.save(channel(id), ALICE);
+        }
         Path copy = source.clone.resolve(".gitsync-pending/alice/channels/c1");
         FileUtils.deleteRecursively(copy);
 
@@ -1912,6 +1914,119 @@ class EngineRoundTripTest {
         source.plugin.discardPending("alice", "alice");
         assertTrue(source.plugin.getPending("alice").isEmpty());
         assertNull(commit());
+    }
+
+    @Test
+    void aCommitRefusesAnOlderChannelAfterASaveHookFailed() throws Exception {
+        useRealChannelHooks();
+        saveRealChannel("c1", "return 'older';");
+        saveRealChannel("c2", "return 'other';");
+        try (var full = Mockito.mockConstruction(ArtifactSerializer.class, (serializer, context) ->
+                Mockito.doThrow(new IOException("No space left on device"))
+                        .when(serializer).serializeChannel(any()))) {
+            saveRealChannel("c1", "return 'newer';");
+        }
+        assertFalse(source.plugin.getSyncLog(1).get(0).isSuccess());
+
+        assertCommitRefused("'name c1'", "revision 1", "revision 2", "edit and save it again");
+        assertEquals(2, source.plugin.getPending("alice").size());
+
+        saveRealChannel("c1", "return 'newest';");
+        String commit = commit();
+        assertTrue(inGit(commit, "channels/c1/channel.xml").contains("newest"));
+        assertTrue(inGit(commit, "channels/c2/channel.xml").contains("other"));
+        assertTrue(source.plugin.getPending("alice").isEmpty());
+    }
+
+    @Test
+    void aCommitRefusesAChannelThatAnImportReplacedAndNoOther() throws Exception {
+        useRealChannelHooks();
+        saveRealChannel("c1", "return 'merged';");
+        saveRealChannel("c2", "return 'merged';");
+        merge(commit());
+
+        // An import that leaves the pending channel alone does not stop its commit.
+        saveRealChannel("c1", "return 'edited';");
+        changeMain(work -> {
+            Path file = work.resolve("channels/c2/channel.xml");
+            Files.writeString(file, Files.readString(file).replace("'merged'", "'from Git'"));
+        });
+        importOnSource("c2");
+        assertTrue(inGit(commit(), "channels/c1/channel.xml").contains("edited"));
+
+        saveRealChannel("c1", "return 'edited again';");
+        importOnSource("c1");
+        assertCommitRefused("'name c1'", "revision");
+        assertEquals(1, source.plugin.getPending("alice").size());
+        assertTrue(Files.readString(source.clone.resolve(
+                ".gitsync-pending/alice/channels/c1/channel.xml")).contains("edited again"));
+        source.plugin.discardPending("alice", "alice");
+        assertNull(commit());
+    }
+
+    private void importOnSource(String id) throws Exception {
+        PromotionRequest request = new PromotionRequest();
+        request.setFresh(true);
+        request.setDeploy(false);
+        request.setChannelIds(Set.of(id));
+        PromotionResult result = source.plugin.promote(request);
+        assertTrue(result.isSuccess(), String.valueOf(result.getErrors()));
+    }
+
+    @Test
+    void aCommitRefusesAChannelOrADeletionThatDoesNotMatchTheServer() throws Exception {
+        useRealChannelHooks();
+        saveRealChannel("c1", "return 1;");
+        merge(commit());
+
+        saveRealChannel("c1", "return 2;");
+        Object[] row = source.channelRows.remove("c1");
+        assertCommitRefused("'name c1'", "no longer has this channel");
+        source.channelRows.put("c1", row);
+
+        source.plugin.remove(channel("c1"), ALICE);
+        assertCommitRefused("'name c1'", "deletion is pending", "Delete it again");
+        source.channelRows.remove("c1");
+        String commit = commit();
+        assertNull(inGitHash(commit + ":channels/c1"));
+        assertTrue(source.plugin.getPending("alice").isEmpty());
+    }
+
+    @Test
+    void aCommitAsksThePrimaryDatabaseAndStopsIfThatFails() throws Exception {
+        useRealChannelHooks();
+        source.replica = new Server();
+        saveRealChannel("c1", "return 1;");
+        SqlSessionManager primary = SqlConfig.getInstance().getSqlSessionManager();
+        Mockito.doThrow(new IllegalStateException("database down"))
+                .when(primary).selectList(EngineRecords.CHANNELS);
+
+        IOException refusal = assertThrows(IOException.class, this::commit);
+
+        assertTrue(refusal.getMessage().contains("Nothing was committed"), refusal.getMessage());
+        assertNull(inGitHash("refs/heads/work/alice"));
+        assertEquals(1, source.plugin.getPending("alice").size());
+        assertEquals(refusal.getMessage(), source.plugin.getStatus().getLastError());
+        SqlSessionManager back = database(false);
+        when(SqlConfig.getInstance().getSqlSessionManager()).thenReturn(back);
+        assertNotNull(commit());
+    }
+
+    /** Makes the engine's own channel controller call the hooks of the source server. */
+    private void useRealChannelHooks() throws Exception {
+        useRealChannelControllers();
+        when(extensions.getChannelPlugins()).thenReturn(Map.of("gitsync", source.plugin));
+    }
+
+    private void assertCommitRefused(String... reasons) throws Exception {
+        String before = inGitHash("refs/heads/work/alice");
+        Exception e = assertThrows(IOException.class, this::commit);
+        for (String reason : reasons) {
+            assertTrue(e.getMessage().contains(reason), e.getMessage());
+        }
+        assertTrue(e.getMessage().startsWith("Nothing was committed"), e.getMessage());
+        assertEquals(before, inGitHash("refs/heads/work/alice"));
+        assertFalse(source.plugin.getSyncLog(1).get(0).isSuccess());
     }
 
     // -------------------------------------------------------------------

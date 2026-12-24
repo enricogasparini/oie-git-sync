@@ -72,6 +72,8 @@ With push on, a commit that succeeds is on the remote. If the push fails or the 
 
 A commit also stops, and keeps your changes pending, if the plugin has no complete copy of one. It does the same if OIE returns older code than you saved.
 
+A commit also stops if a channel on the server is not the version in your pending changes. For example, an import may have replaced the channel after you saved it, or the plugin may have failed to record your last save. [Pending changes no longer match this server](troubleshooting.md#pending-changes-no-longer-match-this-server) says what to do.
+
 With push off, every commit stays in the local clone. After you turn push on, the next commit to a branch publishes that branch only.
 
 The default branch pattern includes the date, so today's commit does not publish a branch left over from yesterday.

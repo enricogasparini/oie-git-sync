@@ -27,6 +27,7 @@ import java.nio.file.attribute.FileTime;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 
 import org.eclipse.jgit.api.Git;
@@ -445,7 +446,8 @@ class RepositorySafetyTest {
         settings.setProperty(GitSyncProperties.PUSH_ENABLED, String.valueOf(push));
         plugin.init(settings);
         plugin.start();
-        try (var factory = mockStatic(ControllerFactory.class, RETURNS_DEEP_STUBS)) {
+        try (var factory = mockStatic(ControllerFactory.class, RETURNS_DEEP_STUBS);
+                var database = EngineDatabase.listing(Map.of("Y", 1))) {
             PendingChangeTracker tracker = new PendingChangeTracker(clone);
             tracker.recordDelete("alice", PendingChange.Type.CHANNEL, "X", "Orders", true);
             tracker.recordDelete("alice", PendingChange.Type.CHANNEL, "never", "Never", true);
@@ -533,7 +535,8 @@ class RepositorySafetyTest {
         manager.close();
         git("add channels/X/channel.xml", "push HEAD:refs/heads/main");
         GitSyncPlugin plugin = startPlugin(push);
-        try (var factory = mockStatic(ControllerFactory.class, RETURNS_DEEP_STUBS)) {
+        try (var factory = mockStatic(ControllerFactory.class, RETURNS_DEEP_STUBS);
+                var database = EngineDatabase.listing(Map.of("Y", 1))) {
             deleteOrders();
             for (int attempt = 0; attempt < 2; attempt++) {
                 IllegalStateException kept = assertThrows(IllegalStateException.class,
@@ -582,7 +585,8 @@ class RepositorySafetyTest {
         manager.close();
         git("add channels/X/channel.xml", "push HEAD:refs/heads/main");
         GitSyncPlugin plugin = startPlugin(true);
-        try (var factory = mockStatic(ControllerFactory.class, RETURNS_DEEP_STUBS)) {
+        try (var factory = mockStatic(ControllerFactory.class, RETURNS_DEEP_STUBS);
+                var database = EngineDatabase.listing(Map.of("Y", 1))) {
             deleteOrders();
             IllegalStateException kept = assertThrows(IllegalStateException.class,
                     () -> plugin.commitPending("alice", "Remove"));
@@ -602,7 +606,8 @@ class RepositorySafetyTest {
     void aDeletionThatTheTargetBranchAlreadyCarriesIsDone() throws Exception {
         git("add channels/X/channel.xml", "push HEAD:refs/heads/main");
         GitSyncPlugin plugin = startPlugin(true);
-        try (var factory = mockStatic(ControllerFactory.class, RETURNS_DEEP_STUBS)) {
+        try (var factory = mockStatic(ControllerFactory.class, RETURNS_DEEP_STUBS);
+                var database = EngineDatabase.listing(Map.of("Y", 1))) {
             deleteOrders();
             assertNotNull(plugin.commitPending("alice", "Remove"));
             deleteOrders();
@@ -617,7 +622,8 @@ class RepositorySafetyTest {
     @Test
     void aDeletionOfAChannelThatGitNeverHadIsDone() throws Exception {
         GitSyncPlugin plugin = startPlugin(true);
-        try (var factory = mockStatic(ControllerFactory.class, RETURNS_DEEP_STUBS)) {
+        try (var factory = mockStatic(ControllerFactory.class, RETURNS_DEEP_STUBS);
+                var database = EngineDatabase.listing(Map.of("Y", 1))) {
             deleteOrders();
             assertNull(plugin.commitPending("alice", "Remove"));
             assertTrue(plugin.getPending("alice").isEmpty());
@@ -664,7 +670,8 @@ class RepositorySafetyTest {
     void theNextOperationTriesAFailedCloneAgain(String operation) throws Exception {
         Files.move(bare, root.resolve("away"));
         GitSyncPlugin plugin = startPlugin(true);
-        try (var factory = mockStatic(ControllerFactory.class, RETURNS_DEEP_STUBS)) {
+        try (var factory = mockStatic(ControllerFactory.class, RETURNS_DEEP_STUBS);
+                var database = EngineDatabase.listing(Map.of("Y", 1))) {
             deleteOrders();
             assertFalse(plugin.getStatus().isRepoInitialised());
             IllegalStateException failure = assertThrows(IllegalStateException.class,

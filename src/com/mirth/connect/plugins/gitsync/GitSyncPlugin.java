@@ -904,7 +904,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
   private String commit(String username, String customMessage, String trailer) throws Exception {
     openRepository();
 
-    PendingChangeList pending = pendingTracker.getPending(username);
+    PendingChangeList pending = takePending(username);
     if (pending.isEmpty()) {
       logger.info("No pending changes for user {}", LogSanitiser.clean(username));
       return null;
@@ -1046,6 +1046,32 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     }
 
     return hash;
+  }
+
+  /** Returns a user's pending changes, or throws if a channel is no longer as they have it. */
+  private PendingChangeList takePending(String username) throws IOException {
+    try {
+      PendingChangeList pending = pendingTracker.getPending(username);
+      if (!ChannelRevisions.hasChannels(pending)) {
+        return pending;
+      }
+      List<SyncRecord> outdated;
+      ChannelController controller = ControllerFactory.getFactory().createChannelController();
+      // The engine stores a channel and calls the hooks under this lock, so no save is half done.
+      synchronized (controller) {
+        pending = pendingTracker.getPending(username);
+        outdated = ChannelRevisions.findOutdated(pending);
+      }
+      if (outdated.isEmpty()) {
+        return pending;
+      }
+      outdated.forEach(this::addLogRecord);
+      throw new IOException(ChannelRevisions.explain(outdated));
+    } catch (IOException e) {
+      status.recordFailure(e.getMessage());
+      eventLogger.logSyncFailure("Commit", "commit", e.getMessage());
+      throw e;
+    }
   }
 
   /** Returns the deletions that a merge could undo or leave out, each with its branches. */

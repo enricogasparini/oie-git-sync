@@ -51,8 +51,22 @@ Find the message or state you see in the first column. The messages come from Gi
 | `has no code on this server, or the server could not load it` | A commit or snapshot found a template without code. **Check the server log before you save the library**, because saving it while OIE cannot read a template could drop that template from it. Fix what the log shows, or restore the code of the template, then try again |
 | `was saved during the commit` | Someone saved the library while the commit ran. Commit again |
 | `its pending copy is missing or incomplete` | The plugin's own copy of your change is gone, and the change stays pending. Edit and save the channel or library again, or click **Discard All**, which clears all your pending changes |
+| `pending changes no longer match this server` | The server holds another version of a channel than your pending changes do. [Choose which version to keep](#pending-changes-no-longer-match-this-server) |
+| `could not read from the OIE database which version of each channel` | The plugin could not compare your pending changes with the server. Fix what the server log shows, then commit again |
 | `Snapshot stopped, and nothing was committed` | The message names each artefact that the plugin could not export, with the reason. Fix those, then take the snapshot again |
 | `The server could not load` | OIE lists the channel, group or library with this ID but cannot read it, so a snapshot would drop it from Git. The server log says why. Correct it or delete it in OIE, or [exclude the channel](using-git-sync.md#exclude-channels-from-git), then take the snapshot again |
+
+### Pending changes no longer match this server
+
+The commit stops because Git would get a version of a channel that the server does not hold. The message names each channel. Your changes stay pending.
+
+| What the message says | Likely cause | What to do |
+|---|---|---|
+| `the pending copy is revision 1, but the server holds revision 2` | The plugin failed to record a save, or an import or another server that shares the database changed the channel | Check the channel in OIE. To commit the version on the server, make an edit and save it, because OIE does not record a save that changes nothing |
+| `the server no longer has this channel` | An import removed the channel, or the plugin failed to record its deletion | Discard your pending changes, then take a snapshot |
+| `its deletion is pending, but the server has the channel` | An import brought the channel back after you deleted it | Delete it again, or edit and save it to keep it |
+
+To drop the pending version instead, click **Discard All**, which clears all your pending changes. Then use **Snapshot to Git**. It exports what the server holds, so your other saved changes still reach Git.
 
 ## Imports and promotions
 
