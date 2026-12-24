@@ -7,6 +7,7 @@ package com.mirth.connect.plugins.gitsync;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
@@ -74,15 +75,6 @@ class CredentialStoreTest {
         }
 
         @Test
-        void alreadyEncryptedIsIdempotent() {
-            // The contract says encrypt() on an {enc}-tagged value returns it
-            // unchanged so re-saving the settings form without editing the
-            // password doesn't re-encrypt or drift the stored value.
-            String tagged = CredentialStore.ENCRYPTED_PREFIX + "whatever";
-            assertEquals(tagged, CredentialStore.encrypt(tagged));
-        }
-
-        @Test
         void plaintextIsEncryptedWithPrefixWhenEncryptorAvailable() throws Exception {
             Encryptor encryptor = mock(Encryptor.class);
             when(encryptor.encrypt("secret")).thenReturn("CIPHERTEXT");
@@ -100,39 +92,30 @@ class CredentialStoreTest {
         }
 
         @Test
-        void plaintextPassesThroughWhenEncryptorIsNull() {
-            // getEncryptor() may return null during early server startup before
-            // the encryption subsystem has initialised. CredentialStore logs a
-            // warning and returns the plaintext rather than throwing — the
-            // caller will see an unencrypted value and the next save will
-            // encrypt it.
+        void refusesWhenEncryptorIsNull() {
             ConfigurationController cc = mock(ConfigurationController.class);
             when(cc.getEncryptor()).thenReturn(null);
             try (MockedStatic<ConfigurationController> mocked =
                     mockStatic(ConfigurationController.class)) {
                 mocked.when(ConfigurationController::getInstance).thenReturn(cc);
 
-                assertEquals("secret", CredentialStore.encrypt("secret"));
+                assertThrows(IllegalStateException.class, () -> CredentialStore.encrypt("secret"));
             }
         }
 
         @Test
-        void plaintextPassesThroughWhenGetInstanceThrows() {
-            // Belt-and-braces: if even ConfigurationController.getInstance()
-            // blows up (unlikely but possible during bootstrapping), we fall
-            // back to plaintext rather than propagating the exception up
-            // through a save-credentials code path.
+        void refusesWhenGetInstanceThrows() {
             try (MockedStatic<ConfigurationController> mocked =
                     mockStatic(ConfigurationController.class)) {
                 mocked.when(ConfigurationController::getInstance)
                         .thenThrow(new RuntimeException("not ready"));
 
-                assertEquals("secret", CredentialStore.encrypt("secret"));
+                assertThrows(IllegalStateException.class, () -> CredentialStore.encrypt("secret"));
             }
         }
 
         @Test
-        void plaintextPassesThroughWhenEncryptorThrows() throws Exception {
+        void refusesWhenEncryptorThrows() throws Exception {
             Encryptor encryptor = mock(Encryptor.class);
             when(encryptor.encrypt(anyString())).thenThrow(new RuntimeException("kaboom"));
             ConfigurationController cc = mock(ConfigurationController.class);
@@ -141,11 +124,7 @@ class CredentialStoreTest {
                     mockStatic(ConfigurationController.class)) {
                 mocked.when(ConfigurationController::getInstance).thenReturn(cc);
 
-                // Encryption failure is logged at ERROR and the caller gets the
-                // plaintext back. The next save will retry. Not ideal, but the
-                // alternative is throwing during settings save and breaking
-                // the admin console.
-                assertEquals("secret", CredentialStore.encrypt("secret"));
+                assertThrows(IllegalStateException.class, () -> CredentialStore.encrypt("secret"));
             }
         }
     }
@@ -193,22 +172,21 @@ class CredentialStoreTest {
         }
 
         @Test
-        void taggedValueReturnsEmptyWhenEncryptorIsNull() {
-            // decrypt() returns "" (not the ciphertext) on missing encryptor
-            // so the caller doesn't accidentally treat the encrypted blob as
-            // a plaintext credential and attempt to authenticate with it.
+        void taggedValueIsUnreadableWhenEncryptorIsNull() {
+            // Neither the ciphertext nor an empty password, because the caller
+            // would then try to sign in with it.
             ConfigurationController cc = mock(ConfigurationController.class);
             when(cc.getEncryptor()).thenReturn(null);
             try (MockedStatic<ConfigurationController> mocked =
                     mockStatic(ConfigurationController.class)) {
                 mocked.when(ConfigurationController::getInstance).thenReturn(cc);
 
-                assertEquals("", CredentialStore.decrypt("{enc}CIPHERTEXT"));
+                assertNull(CredentialStore.decrypt("{enc}CIPHERTEXT"));
             }
         }
 
         @Test
-        void taggedValueReturnsEmptyWhenEncryptorThrows() throws Exception {
+        void taggedValueIsUnreadableWhenEncryptorThrows() throws Exception {
             Encryptor encryptor = mock(Encryptor.class);
             when(encryptor.decrypt(anyString())).thenThrow(new RuntimeException("bad key"));
             ConfigurationController cc = mock(ConfigurationController.class);
@@ -217,7 +195,7 @@ class CredentialStoreTest {
                     mockStatic(ConfigurationController.class)) {
                 mocked.when(ConfigurationController::getInstance).thenReturn(cc);
 
-                assertEquals("", CredentialStore.decrypt("{enc}CIPHERTEXT"));
+                assertNull(CredentialStore.decrypt("{enc}CIPHERTEXT"));
             }
         }
     }
@@ -249,14 +227,9 @@ class CredentialStoreTest {
         }
 
         @Test
-        void encryptIsIdempotentAcrossMultipleSaves() throws Exception {
-            // The scenario this protects against: user hits Save twice on
-            // the settings panel without editing the password. First save
-            // encrypts "hunter2" → "{enc}CIPHER". Second save sees the
-            // {enc}-tagged value from the previous round-trip and must not
-            // re-encrypt it to "{enc}ENC(CIPHER)".
+        void aSecretThatLooksEncryptedIsEncryptedToo() throws Exception {
             Encryptor encryptor = mock(Encryptor.class);
-            when(encryptor.encrypt("hunter2")).thenReturn("CIPHER");
+            when(encryptor.encrypt("{enc}mine")).thenReturn("CIPHER");
             ConfigurationController cc = mock(ConfigurationController.class);
             when(cc.getEncryptor()).thenReturn(encryptor);
 
@@ -264,12 +237,7 @@ class CredentialStoreTest {
                     mockStatic(ConfigurationController.class)) {
                 mocked.when(ConfigurationController::getInstance).thenReturn(cc);
 
-                String first = CredentialStore.encrypt("hunter2");
-                assertEquals("{enc}CIPHER", first);
-
-                String second = CredentialStore.encrypt(first);
-                assertEquals("{enc}CIPHER", second,
-                        "Re-encrypting an already-tagged value must be a no-op");
+                assertEquals("{enc}CIPHER", CredentialStore.encrypt("{enc}mine"));
             }
         }
     }

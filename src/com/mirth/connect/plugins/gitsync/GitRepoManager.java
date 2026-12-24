@@ -27,7 +27,9 @@ import org.eclipse.jgit.api.errors.GitAPIException;
 import org.eclipse.jgit.api.errors.RefNotFoundException;
 import org.eclipse.jgit.api.errors.TransportException;
 import org.eclipse.jgit.diff.DiffEntry;
+import org.eclipse.jgit.dircache.DirCache;
 import org.eclipse.jgit.errors.MissingObjectException;
+import org.eclipse.jgit.lib.FileMode;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.ObjectReader;
 import org.eclipse.jgit.lib.Ref;
@@ -83,6 +85,10 @@ public class GitRepoManager {
   private int pushRetryCount = 3;
   private long pushRetryDelayMs = 2000;
   private CredentialsProvider credentialsProvider;
+
+  /** Why nothing may contact the remote, or null. */
+  private String remoteRefusal;
+
   private boolean remoteExpected;
 
   public GitRepoManager(Path repoPath) {
@@ -103,6 +109,7 @@ public class GitRepoManager {
       if (isGitRepo(repoDir)) {
         logger.info("Opening existing Git repository at {}", repoPath);
         git = Git.open(repoDir);
+        useNoSymlinks();
 
         // Ensure remote is configured (may have been added after initial init)
         if (remoteUrl != null && !remoteUrl.isBlank()) {
@@ -119,6 +126,7 @@ public class GitRepoManager {
           }
         }
       } else if (remoteUrl != null && !remoteUrl.isBlank()) {
+        requireRemoteAllowed();
         logger.info("Cloning from {} to {}", sanitiseUrl(remoteUrl), repoPath);
         Files.createDirectories(repoPath);
         git =
@@ -128,11 +136,17 @@ public class GitRepoManager {
                 .setDirectory(repoDir)
                 .setBranch(branch)
                 .setCredentialsProvider(credentialsProvider)
+                .setNoCheckout(true)
                 .call();
+        useNoSymlinks();
+        if (git.getRepository().exactRef("refs/remotes/" + remoteName + "/" + branch) != null) {
+          checkoutBaseBranch();
+        }
       } else {
         logger.info("Initialising new Git repository at {}", repoPath);
         Files.createDirectories(repoPath);
         git = Git.init().setDirectory(repoDir).setInitialBranch(branch).call();
+        useNoSymlinks();
       }
 
       logger.info("Git repository ready at {}", repoPath);
@@ -159,6 +173,30 @@ public class GitRepoManager {
     } finally {
       gitLock.unlock();
     }
+  }
+
+  /**
+   * Makes Git check out a symbolic link as a small text file. Otherwise a link in the repository
+   * could make the plugin read or replace a file outside the clone. Removes the links that an
+   * earlier version checked out, and the next operation puts the text files in their place. Other
+   * links in the folder stay, because Git did not make them.
+   */
+  private void useNoSymlinks() throws IOException {
+    StoredConfig config = git.getRepository().getConfig();
+    if (!config.getBoolean("core", "symlinks", true)) {
+      return;
+    }
+    DirCache tracked = git.getRepository().readDirCache();
+    for (int i = 0; i < tracked.getEntryCount(); i++) {
+      if (FileMode.SYMLINK.equals(tracked.getEntry(i).getFileMode())) {
+        Path link = repoPath.resolve(tracked.getEntry(i).getPathString());
+        if (Files.isSymbolicLink(link)) {
+          Files.delete(link);
+        }
+      }
+    }
+    config.setBoolean("core", null, "symlinks", false);
+    config.save();
   }
 
   /**
@@ -470,6 +508,7 @@ public class GitRepoManager {
    * knows about the remote, so first note which local branches the remote has already held in full.
    */
   private void fetchAndPrune() throws GitAPIException, IOException {
+    requireRemoteAllowed();
     recordPushedBranches();
     git.fetch()
         .setRemote(remoteName)
@@ -769,6 +808,7 @@ public class GitRepoManager {
       if (!hasRemote()) {
         throw new IllegalStateException("No remote configured");
       }
+      requireRemoteAllowed();
       var refs =
           git.lsRemote()
               .setRemote(remoteName)
@@ -1152,9 +1192,27 @@ public class GitRepoManager {
     }
   }
 
+  /** Stops every operation that would contact the remote, until the next credentials arrive. */
+  public void refuseRemote(String reason) {
+    gitLock.lock();
+    try {
+      remoteRefusal = reason;
+    } finally {
+      gitLock.unlock();
+    }
+  }
+
+  /** Throws if nothing may contact the remote. Every push follows a fetch, which asks first. */
+  private void requireRemoteAllowed() throws IOException {
+    if (remoteRefusal != null) {
+      throw new IOException(remoteRefusal);
+    }
+  }
+
   public void setCredentials(String username, String password) {
     gitLock.lock();
     try {
+      remoteRefusal = null;
       if (username != null && !username.isBlank()) {
         this.credentialsProvider = new UsernamePasswordCredentialsProvider(username, password);
       } else {
@@ -1178,29 +1236,10 @@ public class GitRepoManager {
     return hash.length() > SHORT_HASH_LEN ? hash.substring(0, SHORT_HASH_LEN) : hash;
   }
 
-  /**
-   * Strips any userinfo (user:token@) from an HTTP(S) or SSH URL so credentials embedded in the URL
-   * aren't written to logs.
-   */
+  /** Takes the user name and password out of a URL, so that they do not reach the log. */
   static String sanitiseUrl(String url) {
-    if (url == null) {
-      return null;
-    }
-    try {
-      URIish uri = new URIish(url);
-      if (uri.getUser() == null && uri.getPass() == null) {
-        return url;
-      }
-      return uri.setUser(null).setPass(null).toString();
-    } catch (java.net.URISyntaxException e) {
-      // Not a URI shape we understand — best-effort: strip anything before @
-      int at = url.indexOf('@');
-      int scheme = url.indexOf("://");
-      if (at > 0 && scheme >= 0 && at > scheme) {
-        return url.substring(0, scheme + 3) + url.substring(at + 1);
-      }
-      return url;
-    }
+    RemoteUrl parsed = RemoteUrl.parse(url);
+    return parsed.hasUserInfo() ? parsed.withoutUserInfo() : url;
   }
 
   private boolean isGitRepo(File dir) {

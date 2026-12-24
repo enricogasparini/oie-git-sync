@@ -14,8 +14,14 @@ Find the message or state you see in the first column. The messages come from Gi
 | State is `Enabled (repo not initialised)` | The clone failed, or the existing one did not open, when the plugin started. Check the server log, remote URL and credentials, then save the settings again |
 | `Base branch '...' does not exist locally or on remote` | The remote has no such branch. Create it with at least one commit, or correct **Base Branch** |
 | `has no remote called` | Someone removed or renamed the remote in the local clone. Save the settings again, which adds it back |
-| `storing credential unencrypted` in the server log | OIE had not finished starting. Save the settings again with the credential entered |
-| `Failed to decrypt stored credential` in the server log | Enter the credential again in **Settings > Git Sync** |
+| `cannot read the stored Git credential` | The server cannot decrypt the credential, usually because someone restored the settings from another server or replaced the keystore. The plugin does not contact the remote until you enter the credential again in **Settings > Git Sync** and save |
+| `encryption is not ready` or `could not encrypt the secret` | The plugin did not store the secret. Wait until OIE has started, or fix the encryption error in the server log, then save again |
+| `The Git Sync settings were not saved` | The plugin kept the earlier settings. The rest of the message gives the reason |
+| `could not be stored` | The database refused the settings, or did not return what the plugin saved. The earlier settings still apply. Check the server log and the database, then save again |
+| `the database may still hold them` | The save failed, and so did putting the earlier settings back. Fix the database and save again. Then change any credential or API key that the save contained |
+| `The engine held ... in clear` in the server log | The plugin has encrypted the stored value, but [change the secret](upgrading.md#change-your-secrets), because the event log may still have it |
+| `Removed the stored secrets that are in clear` in the server log | The plugin could not encrypt them when it started. Enter the credential and [set the API key](reference.md#set-the-credential-and-the-api-key) again. Until then, promotions that need the key get a 403 |
+| `Take the user name, token or password out of the remote URL` | Enter them in **Username** and **Password / Token** instead |
 | State is `Unknown` | The console could not read the plugin status. Check that OIE loaded the plugin |
 
 ## Commits and snapshots
@@ -39,7 +45,8 @@ Find the message or state you see in the first column. The messages come from Gi
 
 | What you see | Cause and fix |
 |---|---|
-| A promotion returns 403 and the server log says it could not decrypt the API key | [Set the `apiKey` property](reference.md#properties-the-panel-does-not-show) again |
+| A promotion returns 403 and the server log says it could not decrypt the API key | [Set the API key](reference.md#set-the-credential-and-the-api-key) again |
+| `Invalid or missing X-GitSync-API-Key header` in the console | The key you entered is wrong, or someone set one since the panel last loaded. Refresh the panel and import again |
 | An import reports errors | The next import tries the failed artefacts again. Fix the cause and import again |
 | `this server's copy may have local edits` | The request had `overwrite` set to `false`, and the channel matches no version that this server [has a record of importing](reference.md#how-an-import-finds-local-edits). Copy any edit you need into Git, then send `overwrite` as `true`. Until then, imports leave this channel alone and report it each time. The other channels still import and deploy |
 | `Deployment skipped` | Part of the import failed, so the server deployed no channel. Fix the errors, then run the same import again, which also deploys the channels that imported this time |

@@ -7,6 +7,7 @@ package com.mirth.connect.plugins.gitsync;
 import static com.mirth.connect.client.core.api.servlets.ExtensionServletInterface.OPERATION_PLUGIN_PROPERTIES_GET;
 import static com.mirth.connect.client.core.api.servlets.ExtensionServletInterface.OPERATION_PLUGIN_PROPERTIES_SET;
 import static com.mirth.connect.plugins.gitsync.GitSyncServletInterface.PERMISSION_MANAGE;
+import static com.mirth.connect.plugins.gitsync.GitSyncServletInterface.PERMISSION_PROMOTE;
 import static com.mirth.connect.plugins.gitsync.GitSyncServletInterface.PERMISSION_VIEW;
 import static com.mirth.connect.plugins.gitsync.GitSyncServletInterface.PLUGIN_POINT;
 
@@ -69,6 +70,10 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
   private static final Logger logger = LogManager.getLogger(GitSyncPlugin.class);
   private static final int MAX_LOG_SIZE = 500;
 
+  private static final String UNREADABLE_CREDENTIAL =
+      "This server cannot read the stored Git credential, so the plugin did not contact the remote."
+          + " Enter the credential again in Settings > Git Sync and save";
+
   private static GitSyncPlugin instance;
 
   // These fields are written by init()/update() and read by save/remove hooks and Jetty request
@@ -107,9 +112,9 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
   }
 
   /**
-   * Returns the decrypted API key for the promotion endpoint, or empty string if not configured or
-   * not decryptable. Called by {@link GitSyncServlet} to validate the X-GitSync-API-Key header,
-   * after {@link #isApiKeyConfigured()} has told those two cases apart.
+   * Returns the decrypted API key for the promotion endpoint, an empty string if there is none, or
+   * null if this server cannot read it. Called by {@link GitSyncServlet} to validate the
+   * X-GitSync-API-Key header, after {@link #isApiKeyConfigured()} has told those two cases apart.
    */
   public String getApiKey() {
     if (currentProperties == null) {
@@ -137,12 +142,12 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
 
   @Override
   public void init(Properties properties) {
-    currentProperties = properties;
+    currentProperties = SettingsStore.protectAtStart(properties);
     status = new GitSyncStatus();
     eventLogger = new SyncEventLogger();
 
     registerXStreamAliases();
-    applyProperties(properties);
+    applyProperties(currentProperties);
     logger.info("Git Sync plugin initialised (enabled={})", enabled);
   }
 
@@ -196,33 +201,32 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     logger.info("Git Sync plugin stopped");
   }
 
+  /**
+   * Takes a settings save. The engine calls this after it has stored what it received, and does not
+   * say whether that replaced all the settings or was merged into them. So a setting that the save
+   * leaves out always keeps its value, and a setting that is present but empty is cleared.
+   *
+   * @throws IllegalStateException if a secret in the save cannot be encrypted or the settings
+   *     cannot be stored. The plugin then keeps its earlier settings.
+   */
   @Override
   public void update(Properties properties) {
     boolean couldPush = currentProperties != null && GitSyncProperties.pushes(currentProperties);
+
+    // An import that is still running must not put the old settings back, in memory or stored.
+    // Store before anything that can wait for Git, because the engine may have stored a secret in
+    // clear.
+    synchronized (importState) {
+      currentProperties = SettingsStore.save(currentProperties, properties);
+    }
     if (repoManager != null) {
       repoManager.close();
     }
-
-    Properties sanitised = applyCredentialSavePolicy(properties);
-    // An import that is still running must not put the old settings back, in memory or stored.
-    synchronized (importState) {
-      keepImportState(sanitised);
-      currentProperties = sanitised;
-      // Persist the sanitised (encrypted credential, preserved-on-blank) properties back to OIE so
-      // the next read round-trips stable values.
-      try {
-        ControllerFactory.getFactory()
-            .createExtensionController()
-            .setPluginProperties(PLUGIN_POINT, sanitised);
-      } catch (Exception e) {
-        logger.warn("Failed to persist sanitised plugin properties", e);
-      }
-    }
-    applyProperties(sanitised);
+    applyProperties(currentProperties);
 
     if (enabled) {
       start();
-      if (!couldPush && GitSyncProperties.pushes(sanitised)) {
+      if (!couldPush && GitSyncProperties.pushes(currentProperties)) {
         String warning = getStatus().unpushedWarning();
         if (!warning.isEmpty()) {
           logger.warn(LogSanitiser.clean(warning));
@@ -233,97 +237,35 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     logger.info("Git Sync plugin configuration updated (enabled={})", enabled);
   }
 
-  /** Keeps what the imports recorded. A client may send an old copy of it, or none. */
-  private void keepImportState(Properties incoming) {
-    if (currentProperties == null) {
-      return;
-    }
-    for (String key :
-        List.of(GitSyncProperties.LAST_PROMOTED_COMMIT, GitSyncProperties.UNFINISHED_IMPORTS)) {
-      String held = currentProperties.getProperty(key);
-      if (held == null) {
-        incoming.remove(key);
-      } else {
-        incoming.setProperty(key, held);
-      }
-    }
+  /** Encrypts and stores the Git password or token. Does not contact the remote. */
+  public void setCredential(String credential) {
+    storeSecret(GitSyncProperties.CREDENTIAL_PASSWORD, SettingsStore.encryptNew(credential));
   }
 
-  /**
-   * Applies the credential-save policy to incoming properties from the client:
-   *
-   * <ul>
-   *   <li>If the incoming password is blank and there is an existing stored value, the existing
-   *       value is preserved (blank = "no change", matching typical password-field UX).
-   *   <li>If the incoming password is non-blank and not already tagged as encrypted, it is
-   *       encrypted via {@link CredentialStore#encrypt(String)} before being written to the
-   *       properties that get persisted.
-   *   <li>Already-encrypted values round-trip unchanged.
-   * </ul>
-   *
-   * Returns a new {@link Properties} instance; the input is not mutated.
-   */
-  private Properties applyCredentialSavePolicy(Properties incoming) {
-    Properties result = new Properties();
-    result.putAll(incoming);
+  public void clearCredential() {
+    storeSecret(GitSyncProperties.CREDENTIAL_PASSWORD, "");
+  }
 
-    String incomingPassword = incoming.getProperty(GitSyncProperties.CREDENTIAL_PASSWORD, "");
-    String existingPassword =
-        currentProperties != null
-            ? currentProperties.getProperty(GitSyncProperties.CREDENTIAL_PASSWORD, "")
-            : "";
+  /** Encrypts and stores the key that the promotion endpoints ask for. */
+  public void setApiKey(String apiKey) {
+    storeSecret(GitSyncProperties.API_KEY, SettingsStore.encryptNew(apiKey));
+  }
 
-    if (incomingPassword.isEmpty() && !existingPassword.isEmpty()) {
-      result.setProperty(GitSyncProperties.CREDENTIAL_PASSWORD, existingPassword);
-    } else if (!incomingPassword.isEmpty() && !CredentialStore.isEncrypted(incomingPassword)) {
-      result.setProperty(
-          GitSyncProperties.CREDENTIAL_PASSWORD, CredentialStore.encrypt(incomingPassword));
+  public void clearApiKey() {
+    storeSecret(GitSyncProperties.API_KEY, "");
+  }
+
+  private void storeSecret(String key, String encrypted) {
+    synchronized (importState) {
+      currentProperties = SettingsStore.save(currentProperties, key, encrypted);
     }
-
-    // API key: empty means "clear / disabled" (unlike the Git credential
-    // where empty means "keep existing"). This lets admins disable the
-    // guard by saving with an empty API key.
-    String incomingApiKey = incoming.getProperty(GitSyncProperties.API_KEY, "");
-    if (!incomingApiKey.isEmpty() && !CredentialStore.isEncrypted(incomingApiKey)) {
-      result.setProperty(GitSyncProperties.API_KEY, CredentialStore.encrypt(incomingApiKey));
-    }
-
-    return result;
+    applyCredential(currentProperties);
+    logger.info("Changed the stored value of {}", key);
   }
 
   @Override
   public Properties getDefaultProperties() {
-    Properties defaults = new Properties();
-    defaults.setProperty(GitSyncProperties.ENABLED, "false");
-    defaults.setProperty(GitSyncProperties.REPO_PATH, GitSyncProperties.DEFAULT_REPO_PATH);
-    defaults.setProperty(GitSyncProperties.REMOTE_URL, "");
-    defaults.setProperty(GitSyncProperties.REMOTE_NAME, GitSyncProperties.DEFAULT_REMOTE_NAME);
-    defaults.setProperty(GitSyncProperties.BRANCH, GitSyncProperties.DEFAULT_BRANCH);
-    defaults.setProperty(GitSyncProperties.PUSH_ENABLED, "true");
-    defaults.setProperty(
-        GitSyncProperties.PUSH_RETRY_COUNT,
-        Integer.toString(GitSyncProperties.DEFAULT_PUSH_RETRY_COUNT));
-    defaults.setProperty(
-        GitSyncProperties.PUSH_RETRY_DELAY_MS,
-        Long.toString(GitSyncProperties.DEFAULT_PUSH_RETRY_DELAY_MS));
-    defaults.setProperty(GitSyncProperties.CREDENTIAL_TYPE, CredentialType.NONE.name());
-    defaults.setProperty(GitSyncProperties.CREDENTIAL_USERNAME, "");
-    defaults.setProperty(GitSyncProperties.CREDENTIAL_PASSWORD, "");
-    defaults.setProperty(
-        GitSyncProperties.COMMIT_AUTHOR_NAME, GitSyncProperties.DEFAULT_AUTHOR_NAME);
-    defaults.setProperty(
-        GitSyncProperties.COMMIT_AUTHOR_EMAIL, GitSyncProperties.DEFAULT_AUTHOR_EMAIL);
-    defaults.setProperty(
-        GitSyncProperties.COMMIT_BRANCH_PATTERN, GitSyncProperties.DEFAULT_COMMIT_BRANCH_PATTERN);
-    defaults.setProperty(GitSyncProperties.ENVIRONMENT_NAME, GitSyncProperties.DEFAULT_ENVIRONMENT);
-    defaults.setProperty(GitSyncProperties.NODE_ROLE, NodeRole.BOTH.name());
-    defaults.setProperty(GitSyncProperties.SYNC_CHANNELS, "true");
-    defaults.setProperty(GitSyncProperties.SYNC_CODE_TEMPLATES, "true");
-    defaults.setProperty(GitSyncProperties.SYNC_GLOBAL_SCRIPTS, "true");
-    defaults.setProperty(GitSyncProperties.SYNC_CHANNEL_GROUPS, "true");
-    defaults.setProperty(GitSyncProperties.API_KEY, "");
-    defaults.setProperty(GitSyncProperties.DRIFT_BRANCH_PATTERN, "");
-    return defaults;
+    return SettingsStore.defaults();
   }
 
   @Override
@@ -346,7 +288,16 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
                 PERMISSION_MANAGE, GitSyncServletInterface.class, OPERATION_PLUGIN_PROPERTIES_SET),
             new String[] {TaskConstants.SETTINGS_SAVE});
 
-    return new ExtensionPermission[] {viewPermission, managePermission};
+    ExtensionPermission promotePermission =
+        new ExtensionPermission(
+            PLUGIN_POINT,
+            PERMISSION_PROMOTE,
+            "Import from Git into this server, and preview an import.",
+            OperationUtil.getOperationNamesForPermission(
+                PERMISSION_PROMOTE, GitSyncServletInterface.class),
+            new String[0]);
+
+    return new ExtensionPermission[] {viewPermission, managePermission, promotePermission};
   }
 
   // -----------------------------------------------------------------------
@@ -721,6 +672,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
                 if (configProps == null || configProps.isEmpty()) {
                   return 0;
                 }
+                clearSyncDirectory(workingTreeRoot, "config-map");
                 wtSerializer.serializeConfigMapTemplate(configProps);
                 return 1;
               });
@@ -847,11 +799,26 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     return pendingTracker.getUsersWithPending();
   }
 
-  public void discardPending(String username) throws IOException {
+  public void discardPending(String username, String caller) throws IOException {
     if (pendingTracker != null) {
       pendingTracker.clearPending(username);
-      logger.info("Discarded pending changes for user {}", LogSanitiser.clean(username));
+      logger.info(
+          "User {} discarded the pending changes of user {}",
+          LogSanitiser.clean(caller),
+          LogSanitiser.clean(username));
     }
+  }
+
+  /**
+   * Commits a user's pending changes on behalf of the caller. The commit is still authored by the
+   * user who made the changes, so if the caller is someone else, the message names them.
+   */
+  public String commitPending(String username, String customMessage, String caller)
+      throws Exception {
+    return commit(
+        username,
+        customMessage,
+        caller.equals(username) ? "" : "\n\nCommitted-by: " + LogSanitiser.clean(caller));
   }
 
   /**
@@ -862,6 +829,10 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
    * @return the hash of the commit made or pushed, or null if there was nothing to commit or push
    */
   public String commitPending(String username, String customMessage) throws Exception {
+    return commit(username, customMessage, "");
+  }
+
+  private String commit(String username, String customMessage, String trailer) throws Exception {
     if (!enabled) {
       throw new IllegalStateException("Git Sync is not enabled");
     }
@@ -911,9 +882,10 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     }
 
     String message =
-        customMessage != null && !customMessage.isBlank()
-            ? customMessage
-            : buildBatchCommitMessage(username, channelCount, libraryCount);
+        (customMessage != null && !customMessage.isBlank()
+                ? customMessage
+                : buildBatchCommitMessage(username, channelCount, libraryCount))
+            + trailer;
 
     // Changes that another user took over during this commit
     List<PendingChange> skipped = new ArrayList<>();
@@ -1227,16 +1199,28 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
         properties.getProperty(
             GitSyncProperties.COMMIT_AUTHOR_EMAIL, GitSyncProperties.DEFAULT_AUTHOR_EMAIL));
 
-    CredentialType credentialType =
-        CredentialType.parse(properties.getProperty(GitSyncProperties.CREDENTIAL_TYPE));
-    if (credentialType.requiresUsernamePassword()) {
-      String username = properties.getProperty(GitSyncProperties.CREDENTIAL_USERNAME, "");
-      String storedPassword = properties.getProperty(GitSyncProperties.CREDENTIAL_PASSWORD, "");
-      repoManager.setCredentials(username, CredentialStore.decrypt(storedPassword));
-    }
+    applyCredential(properties);
 
     status.setEnabled(enabled);
     status.setEnvironmentName(environmentName);
+  }
+
+  private void applyCredential(Properties properties) {
+    CredentialType credentialType =
+        CredentialType.parse(properties.getProperty(GitSyncProperties.CREDENTIAL_TYPE));
+    String stored = properties.getProperty(GitSyncProperties.CREDENTIAL_PASSWORD, "");
+    if (!credentialType.requiresUsernamePassword() || stored.isEmpty()) {
+      repoManager.setCredentials(null, null);
+      return;
+    }
+    String password = CredentialStore.decrypt(stored);
+    if (password == null) {
+      repoManager.refuseRemote(UNREADABLE_CREDENTIAL);
+      status.recordFailure(UNREADABLE_CREDENTIAL);
+      return;
+    }
+    repoManager.setCredentials(
+        properties.getProperty(GitSyncProperties.CREDENTIAL_USERNAME, ""), password);
   }
 
   /**

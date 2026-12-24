@@ -7,6 +7,7 @@ package com.mirth.connect.plugins.gitsync;
 import com.mirth.connect.client.core.ClientException;
 import com.mirth.connect.client.core.api.BaseServletInterface;
 import com.mirth.connect.client.core.api.MirthOperation;
+import com.mirth.connect.client.core.api.Param;
 import com.mirth.connect.plugins.gitsync.model.GitSyncStatus;
 import com.mirth.connect.plugins.gitsync.model.PendingChangeList;
 import com.mirth.connect.plugins.gitsync.model.PromotionRequest;
@@ -35,6 +36,9 @@ public interface GitSyncServletInterface extends BaseServletInterface {
   String PERMISSION_VIEW = "View Status";
   String PERMISSION_MANAGE = "Manage Settings";
   String PERMISSION_PROMOTE = "Promote";
+
+  /** Carries the API key of the server with a promotion or preview. */
+  String API_KEY_HEADER = "X-GitSync-API-Key";
 
   @GET
   @Path("/status")
@@ -79,6 +83,49 @@ public interface GitSyncServletInterface extends BaseServletInterface {
       permission = PERMISSION_MANAGE)
   GitSyncStatus resetLocalRepo() throws ClientException;
 
+  // The engine records the parameters of every call in its event log, except those marked
+  // excludeFromAudit. It records whole sets of plugin properties, so a secret never goes there.
+
+  @POST
+  @Path("/credential")
+  @Consumes(MediaType.TEXT_PLAIN)
+  @Operation(summary = "Encrypts and stores the Git password or token.")
+  @MirthOperation(
+      name = "setCredential",
+      display = "Set Git credential",
+      permission = PERMISSION_MANAGE)
+  void setCredential(@Param(value = "credential", excludeFromAudit = true) String credential)
+      throws ClientException;
+
+  @POST
+  @Path("/credential/_clear")
+  @Operation(summary = "Removes the stored Git password or token.")
+  @MirthOperation(
+      name = "clearCredential",
+      display = "Clear Git credential",
+      permission = PERMISSION_MANAGE)
+  void clearCredential() throws ClientException;
+
+  @POST
+  @Path("/apiKey")
+  @Consumes(MediaType.TEXT_PLAIN)
+  @Operation(summary = "Encrypts and stores the API key for the promotion endpoints.")
+  @MirthOperation(
+      name = "setApiKey",
+      display = "Set promotion API key",
+      permission = PERMISSION_MANAGE)
+  void setApiKey(@Param(value = "apiKey", excludeFromAudit = true) String apiKey)
+      throws ClientException;
+
+  @POST
+  @Path("/apiKey/_clear")
+  @Operation(summary = "Removes the API key, which turns off the check on the promotion endpoints.")
+  @MirthOperation(
+      name = "clearApiKey",
+      display = "Clear promotion API key",
+      permission = PERMISSION_MANAGE)
+  void clearApiKey() throws ClientException;
+
   @POST
   @Path("/promote")
   @Operation(summary = "Promotes channel configurations from Git to this OIE instance.")
@@ -111,7 +158,8 @@ public interface GitSyncServletInterface extends BaseServletInterface {
       display = "Commit pending changes",
       permission = PERMISSION_MANAGE)
   GitSyncStatus commitPending(
-      @QueryParam("username") String username, @QueryParam("message") String message)
+      @Param("username") @QueryParam("username") String username,
+      @Param("message") @QueryParam("message") String message)
       throws ClientException;
 
   @POST
@@ -121,5 +169,6 @@ public interface GitSyncServletInterface extends BaseServletInterface {
       name = "discardPending",
       display = "Discard pending changes",
       permission = PERMISSION_MANAGE)
-  GitSyncStatus discardPending(@QueryParam("username") String username) throws ClientException;
+  GitSyncStatus discardPending(@Param("username") @QueryParam("username") String username)
+      throws ClientException;
 }

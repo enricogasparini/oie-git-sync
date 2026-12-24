@@ -32,10 +32,19 @@ When deploying in production:
 | Node role | Production instances should be `RECEIVER`, or `BOTH` with `pushEnabled=false` if you need audit commits from production to a drift branch. This prevents the plugin from pushing manual production edits to the main trunk branch. Read [the limits of push off](#audit-commits-with-push-off) before you choose `BOTH` |
 | Environments | Use distinct trunk branches or distinct repositories for each OIE environment. Do not promote the same commit automatically to multiple environments without a review gate |
 | Review gates | Make promotion from Git to production a manual or pipeline-triggered step that requires a merged, approved pull request on the trunk branch. Never promote automatically and directly from a feature branch |
-| Permissions | Without an extension that adds role-based access control (RBAC), any logged-in OIE user can promote. See [Permissions](docs/reference.md#permissions) |
-| Logging | Treat OIE server logs as sensitive. The plugin removes embedded tokens from remote URLs before logging, but still records commit messages, channel names and usernames. Use `INFO` or higher in production, because `DEBUG` may be noisier |
+| Permissions | **Stock OIE enforces no permissions.** Every logged-in user can call every operation of the plugin. That includes promoting and replacing the API key. If that is too much, install an extension that adds role-based access control (RBAC). See [Permissions](docs/reference.md#permissions) |
+| Passwords in channels | A password typed into a channel goes to Git in clear. [Keep it out of the channel](#passwords-in-channels) before you connect the server to Git |
+| Logging | Treat OIE server logs as sensitive, because the plugin records commit messages, channel names and usernames. Use `INFO` or higher in production, because `DEBUG` may be noisier |
 | Local clone | The clone (default `appdata/git-sync-repo`) may contain channel configurations in plain XML. Restrict filesystem access to the OIE service account |
 | Configuration map | The plugin deliberately never commits configuration map *values* to Git. Do not work around this. Store secrets in a dedicated secret store |
+
+### Passwords in channels
+
+**The plugin does not encrypt or remove passwords in channels.** OIE stores connector settings as clear text, so a database, SFTP, email or HTTP password in a connector goes into `channel.xml` in clear. So does a secret written into a script or code template. Anyone who can read the repository can read it.
+
+1. Put each secret in the configuration map, and refer to it from the channel, such as `${db.password}`. The plugin never sends configuration map values to Git.
+2. Add a secret scan to the pipeline that checks each pull request.
+3. If a password is already in Git, change it. Removing it from the channel leaves it in the history.
 
 ### Audit commits with push off
 
@@ -48,17 +57,21 @@ With `pushEnabled=false`, audit commits exist only in the local clone. Later com
 
 | Protection | How it works |
 |---|---|
-| Credentials encrypted at rest | The plugin encrypts the Git password or token with OIE's `Encryptor` before saving it to the plugin properties database. Saving again does not re-encrypt a stored value, and the console leaves the credential field blank |
-| Clean URLs in logs | The plugin removes the user and token from remote URLs of the form `https://user:token@host/repo.git` before it logs them |
+| Credentials encrypted at rest | The Git password or token and the API key each have [their own operation](docs/reference.md#set-the-credential-and-the-api-key), which encrypts the value with OIE's `Encryptor` before storing it. The engine's event log records that someone changed it, but not the value. If the server cannot encrypt it, the plugin refuses to store it |
+| No sign-in with an unreadable credential | If the server cannot decrypt the stored credential, the plugin does not contact the remote, and each Git operation gives an error |
+| No secrets in the remote URL | The panel refuses a URL of the form `https://user:token@host/repo.git`. If one arrives another way, the plugin moves the token to the encrypted credential and stores the URL without it |
+| No symbolic links | The clone holds a link in the repository as a small text file, so a link cannot lead the plugin to a file outside the clone |
 | No circular sync | A guard marks the thread that runs an import, so the resulting saves do not commit the same change back to Git |
 | No configuration map values | The plugin writes only keys and comments to `config-map-template.json`. Values (credentials, environment secrets) never reach Git |
-| Optional API key on promotion | Set the `apiKey` property (encrypted at rest) to require a second check. Callers of `/promote` and `/promote/preview` must then send a matching `X-GitSync-API-Key` header as well as passing the OIE permission check, or get a 403. The plugin also refuses with a 403 if it cannot decrypt the stored key, until you set the key again. Empty means off. [Saving the settings panel clears it](docs/reference.md#properties-the-panel-does-not-show) |
-| Production drift tracking | When you set `driftBranchPattern`, manual edits on the node go to a dedicated branch such as `prod-drift/{date}` instead of a user feature branch. That gives an audit trail for out-of-band changes on production. [Saving the settings panel clears it](docs/reference.md#properties-the-panel-does-not-show) |
+| Optional API key on promotion | Set the `apiKey` property (encrypted at rest) to require a second check. Callers of `/promote` and `/promote/preview` must then send a matching `X-GitSync-API-Key` header as well as passing the OIE permission check, or get a 403. Changing the key gives nobody the Promote permission. The plugin also refuses with a 403 if it cannot decrypt the stored key, until you set the key again. No key means no check |
+| Production drift tracking | When you set `driftBranchPattern`, manual edits on the node go to a dedicated branch such as `prod-drift/{date}` instead of a user feature branch. That gives an audit trail for out-of-band changes on production |
 | No force push and no automatic `git rebase` | The plugin refuses to rewrite history on the remote. It never merges either. If the local and remote copies of a feature branch have separate commits, it stops with an error and changes neither. After someone merges and deletes a branch on the remote, it recreates the local branch from the current base tip |
 | Dedicated feature branches | User commits go to `gitsync/{username}/{date}` branches (you can change the pattern). They never go directly to the trunk branch while the pattern names another branch, so a review gate stays between editor and production |
 | Licence audit trail | Every Java source file has an SPDX header (a standard licence tag) for MPL-2.0 |
 
-Channel XML may contain encrypted values, because OIE encrypts sensitive connector properties. The plugin commits these as they are, since the encryption key is specific to the server.
+Encryption protects a copy of the database or a configuration backup. It does not protect a secret from people who can edit channels on the same server, because their scripts run inside the engine. Give the service account only the access that the plugin needs.
+
+**A secret sent with the other settings is not protected.** The engine writes a whole settings save to its event log before the plugin sees it. The plugin encrypts the stored value at once, but the event log keeps the original. If a script does this, change the script and then the secret.
 
 ## JAR signing
 

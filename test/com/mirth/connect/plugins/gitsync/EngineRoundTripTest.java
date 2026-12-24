@@ -1549,7 +1549,14 @@ class EngineRoundTripTest {
         var field = GitSyncPlugin.class.getDeclaredField("importState");
         field.setAccessible(true);
         ImportState.Store store = (ImportState.Store) field.get(target.plugin);
-        Thread save = new Thread(() -> target.plugin.update(changed));
+        ControllerFactory shared = ControllerFactory.getFactory();
+        Thread save = new Thread(() -> {
+            // A static mock covers one thread only.
+            try (var factory = mockStatic(ControllerFactory.class)) {
+                factory.when(ControllerFactory::getFactory).thenReturn(shared);
+                target.plugin.update(changed);
+            }
+        });
         store.update(state -> {
             startAndWait(save);
             state.imported(outcome);
@@ -1562,12 +1569,43 @@ class EngineRoundTripTest {
         doAnswer(call -> {
             startAndWait(record);
             waited.add(record.isAlive());
+            current.settings.putAll(call.<Properties>getArgument(1));
             return null;
-        }).when(extensions).setPluginProperties(any(), any());
+        }).when(extensions).setPluginProperties(any(), any(), eq(true));
         target.plugin.update(changed);
         record.join();
         assertEquals(List.of(true), waited);
         assertEquals(commit, lastPromoted());
+    }
+
+    @Test
+    void aSettingsSaveDuringAnImportKeepsWhatBothChanged() throws Exception {
+        newVersionOfC1();
+        use(target);
+        Properties changed = new Properties();
+        changed.putAll(properties());
+        changed.setProperty(GitSyncProperties.ENVIRONMENT_NAME, "new");
+        ControllerFactory shared = ControllerFactory.getFactory();
+        Thread save = new Thread(() -> {
+            try (var factory = mockStatic(ControllerFactory.class)) {
+                factory.when(ControllerFactory::getFactory).thenReturn(shared);
+                target.plugin.update(changed);
+            }
+        });
+        target.channelController = spy(target.channelController);
+        doAnswer(call -> {
+            startAndWait(save);
+            return call.callRealMethod();
+        }).when(target.channelController).updateChannel(any(), any(), anyBoolean(), any());
+
+        assertClean(promote(true));
+        save.join();
+
+        for (Properties held : List.of(properties(), target.settings)) {
+            assertEquals("new", held.getProperty(GitSyncProperties.ENVIRONMENT_NAME));
+            assertEquals(inGitHash("main"),
+                    held.getProperty(GitSyncProperties.LAST_PROMOTED_COMMIT));
+        }
     }
 
     private static void startAndWait(Thread thread) {
@@ -1834,7 +1872,7 @@ class EngineRoundTripTest {
 
         source.plugin.save(channel("c1"), ALICE);
         FileUtils.deleteRecursively(copy);
-        source.plugin.discardPending("alice");
+        source.plugin.discardPending("alice", "alice");
         assertTrue(source.plugin.getPending("alice").isEmpty());
         assertNull(commit());
     }

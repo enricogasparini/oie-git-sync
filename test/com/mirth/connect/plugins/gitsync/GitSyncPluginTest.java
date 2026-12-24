@@ -169,23 +169,27 @@ class GitSyncPluginTest {
     class ExtensionPermissions {
 
         @Test
-        void returnsViewAndManagePermissions() {
-            ExtensionPermission[] permissions = plugin.getExtensionPermissions();
-
-            assertEquals(2, permissions.length);
-            // Can't rely on ordering — assert the permission names are there.
-            boolean sawView = false;
-            boolean sawManage = false;
-            for (ExtensionPermission p : permissions) {
-                if (p.getDisplayName().equals(GitSyncServletInterface.PERMISSION_VIEW)) {
-                    sawView = true;
-                }
-                if (p.getDisplayName().equals(GitSyncServletInterface.PERMISSION_MANAGE)) {
-                    sawManage = true;
+        void coverEveryOperationExactlyOnce() {
+            List<String> registered = new ArrayList<>();
+            java.util.Map<String, List<String>> byName = new java.util.TreeMap<>();
+            for (ExtensionPermission p : plugin.getExtensionPermissions()) {
+                registered.addAll(List.of(p.getOperationNames()));
+                byName.put(p.getDisplayName(), List.of(p.getOperationNames()));
+            }
+            List<String> declared = new ArrayList<>(
+                    List.of("getPluginProperties", "setPluginProperties"));
+            for (var method : GitSyncServletInterface.class.getDeclaredMethods()) {
+                var operation = method.getAnnotation(
+                        com.mirth.connect.client.core.api.MirthOperation.class);
+                if (operation != null) {
+                    declared.add(operation.name());
                 }
             }
-            assertTrue(sawView, "Expected a 'View Status' extension permission");
-            assertTrue(sawManage, "Expected a 'Manage Settings' extension permission");
+            java.util.Collections.sort(registered);
+            java.util.Collections.sort(declared);
+            assertEquals(declared, registered);
+            assertEquals(java.util.Set.of("promote", "previewPromotion"),
+                    java.util.Set.copyOf(byName.get(GitSyncServletInterface.PERMISSION_PROMOTE)));
         }
     }
 
@@ -240,7 +244,8 @@ class GitSyncPluginTest {
             appender.start();
             context.getRootLogger().addAppender(appender);
             Configurator.setLevel(GitSyncPlugin.class.getName(), Level.WARN);
-            try {
+            try (var factory = mockStatic(ControllerFactory.class,
+                    org.mockito.Mockito.RETURNS_DEEP_STUBS)) {
                 props = (Properties) props.clone();
                 props.setProperty(GitSyncProperties.PUSH_ENABLED, "true");
                 plugin.update(props);
@@ -254,7 +259,10 @@ class GitSyncPluginTest {
             }
 
             props.setProperty(GitSyncProperties.ENABLED, "false");
-            plugin.update(props);
+            try (var factory = mockStatic(ControllerFactory.class,
+                    org.mockito.Mockito.RETURNS_DEEP_STUBS)) {
+                plugin.update(props);
+            }
             assertEquals("", plugin.getStatus().unpushedWarning());
         }
 
@@ -328,63 +336,52 @@ class GitSyncPluginTest {
     @DisplayName("update() credential save policy")
     class UpdateCredentialPolicy {
 
-        @Test
-        void blankIncomingPasswordPreservesPreviousStoredValue() {
-            Properties initial = baseProperties();
-            initial.setProperty(GitSyncProperties.CREDENTIAL_TYPE, CredentialType.HTTPS_TOKEN.name());
-            initial.setProperty(GitSyncProperties.CREDENTIAL_PASSWORD, "{enc}oldCipher");
-            plugin.init(initial);
-
-            // Simulate the admin console sending back an empty password field
-            // (user didn't type anything because the existing value is still
-            // in place).
-            try (var mockedCc = mockStatic(com.mirth.connect.server.controllers.ControllerFactory.class,
-                    org.mockito.Mockito.RETURNS_DEEP_STUBS)) {
-                // The persist-back call to setPluginProperties is allowed to
-                // noop in the test — we're not asserting on it here.
-                Properties next = new Properties();
-                next.putAll(initial);
-                next.setProperty(GitSyncProperties.CREDENTIAL_PASSWORD, "");
+        /** Saves these settings on top of a stored credential, and returns what gets stored. */
+        private Properties saved(String stored, Consumer<Properties> change) throws Exception {
+            Encryptor encryptor = mock(Encryptor.class);
+            when(encryptor.encrypt("hunter2")).thenReturn("CIPHER");
+            ConfigurationController cc = mock(ConfigurationController.class);
+            when(cc.getEncryptor()).thenReturn(encryptor);
+            try (MockedStatic<ConfigurationController> mocked =
+                            mockStatic(ConfigurationController.class);
+                    var factory = mockStatic(ControllerFactory.class,
+                            org.mockito.Mockito.RETURNS_DEEP_STUBS)) {
+                mocked.when(ConfigurationController::getInstance).thenReturn(cc);
+                Properties initial = baseProperties();
+                initial.setProperty(GitSyncProperties.CREDENTIAL_TYPE,
+                        CredentialType.HTTPS_TOKEN.name());
+                initial.setProperty(GitSyncProperties.CREDENTIAL_PASSWORD, stored);
+                plugin.init(initial);
+                var extensions = ControllerFactory.getFactory().createExtensionController();
+                Properties database = new Properties();
+                org.mockito.Mockito.doAnswer(call -> {
+                    database.putAll(call.<Properties>getArgument(1));
+                    return null;
+                }).when(extensions).setPluginProperties(any(), any(), eq(true));
+                when(extensions.getPluginProperties(any(), any())).thenReturn(database);
+                Properties next = (Properties) initial.clone();
+                change.accept(next);
                 plugin.update(next);
-
-                // Read back via a fresh init — but that hits getPluginProperties
-                // which we can't stub cleanly. Instead, assert through the
-                // behaviour: a subsequent init with the previously-sanitised
-                // props should still round-trip the {enc} value.
+                var written = org.mockito.ArgumentCaptor.forClass(Properties.class);
+                org.mockito.Mockito.verify(
+                                ControllerFactory.getFactory().createExtensionController())
+                        .setPluginProperties(eq("Git Sync"), written.capture(), eq(true));
+                return written.getValue();
             }
-            // Most important: update() did not throw.
         }
 
         @Test
-        void plaintextIncomingPasswordIsEncryptedBeforePersisting() {
-            Properties initial = baseProperties();
-            initial.setProperty(GitSyncProperties.CREDENTIAL_TYPE, CredentialType.HTTPS_TOKEN.name());
-            initial.setProperty(GitSyncProperties.CREDENTIAL_PASSWORD, "");
-            plugin.init(initial);
+        void aSaveWithoutThePasswordKeepsTheStoredValue() throws Exception {
+            assertEquals("{enc}oldCipher",
+                    saved("{enc}oldCipher", p -> p.remove(GitSyncProperties.CREDENTIAL_PASSWORD))
+                            .getProperty(GitSyncProperties.CREDENTIAL_PASSWORD));
+        }
 
-            Encryptor encryptor = mock(Encryptor.class);
-            try {
-                when(encryptor.encrypt(anyString())).thenReturn("CIPHER");
-            } catch (Exception e) {
-                throw new AssertionError(e);
-            }
-            ConfigurationController cc = mock(ConfigurationController.class);
-            when(cc.getEncryptor()).thenReturn(encryptor);
-
-            try (MockedStatic<ConfigurationController> mocked =
-                         mockStatic(ConfigurationController.class);
-                 var mockedFactory = mockStatic(
-                         com.mirth.connect.server.controllers.ControllerFactory.class,
-                         org.mockito.Mockito.RETURNS_DEEP_STUBS)) {
-                mocked.when(ConfigurationController::getInstance).thenReturn(cc);
-
-                Properties next = new Properties();
-                next.putAll(initial);
-                next.setProperty(GitSyncProperties.CREDENTIAL_PASSWORD, "hunter2");
-                plugin.update(next);
-                // update() does not throw; verification of the encrypted
-                // form happens via CredentialStoreTest which is more direct.
-            }
+        @Test
+        void plaintextIncomingPasswordIsEncryptedBeforePersisting() throws Exception {
+            assertEquals("{enc}CIPHER",
+                    saved("", p -> p.setProperty(GitSyncProperties.CREDENTIAL_PASSWORD, "hunter2"))
+                            .getProperty(GitSyncProperties.CREDENTIAL_PASSWORD));
         }
     }
 
@@ -527,7 +524,7 @@ class GitSyncPluginTest {
             plugin.init(baseProperties());
             plugin.start();
             try {
-                plugin.discardPending("alice");
+                plugin.discardPending("alice", "alice");
                 assertTrue(plugin.getUsersWithPending().isEmpty());
             } finally {
                 plugin.stop();
@@ -641,6 +638,25 @@ class GitSyncPluginTest {
                 org.mockito.Mockito.verify(templates).updateLibrariesAndTemplates(
                         any(), any(), any(), eq(java.util.Set.of("t2")), any(),
                         org.mockito.ArgumentMatchers.anyBoolean());
+            }
+        }
+
+        @Test
+        void aCommitForSomeoneElseNamesTheCaller() throws Exception {
+            startWithRemote();
+            try (var factory = mockStatic(ControllerFactory.class,
+                            org.mockito.Mockito.RETURNS_DEEP_STUBS);
+                    Git bare = Git.open(bareRepo.toFile())) {
+                saveChannel("channel.xml");
+                plugin.commitPending("alice", "Edit", "bob\nCommitted-by: eve");
+                saveChannel("channel.xml", "two.xml");
+                plugin.commitPending("alice", "Own edit", "alice");
+                var log = bare.log().add(bare.getRepository().resolve("refs/heads/work/alice"))
+                        .call().iterator();
+                assertEquals("Own edit", log.next().getFullMessage());
+                String message = log.next().getFullMessage();
+                assertTrue(message.startsWith("Edit\n\nCommitted-by: bob"), message);
+                assertFalse(message.contains("\nCommitted-by: eve"), message);
             }
         }
 

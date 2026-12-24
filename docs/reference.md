@@ -15,12 +15,12 @@ This page lists the facts about the plugin for the Open Integration Engine (OIE)
 | Node Role | `nodeRole` | `BOTH` |
 | Environment Name | `environmentName` | `dev` |
 | Local Repo Path | `repoPath` | `appdata/git-sync-repo` |
-| Remote URL | `remoteUrl` | Blank, which keeps the repository local. A new local repository needs a first commit before the plugin can commit to it |
+| Remote URL | `remoteUrl` | Blank, which keeps the repository local. A new local repository needs a first commit before the plugin can commit to it. Do not put a user name or token in the URL |
 | Base Branch | `branch` | `main` |
 | Push to remote after each commit | `pushEnabled` | `true` |
 | Authentication Type | `credentialType` | `NONE` |
 | Username | `credentialUsername` | Blank |
-| Password / Token | `credentialPassword` | Blank. On save, blank keeps the stored value |
+| Password / Token | `credentialPassword` | Blank. In the panel, blank keeps the stored value. To clear it, change the type to `NONE` or `SSH_KEY` and tick **Remove the stored password or token** |
 | Commit Author Name | `commitAuthorName` | `OIE Git Sync` |
 | Commit Author Email | `commitAuthorEmail` | `gitsync@oie.local` |
 | Branch Pattern | `commitBranchPattern` | `gitsync/{username}/{date}` |
@@ -49,7 +49,7 @@ The last four settings (Channels, Code Templates, Global Scripts and Channel Gro
 
 | Property | Default | Purpose |
 |---|---|---|
-| `apiKey` | Empty (off) | Shared secret for the promotion endpoints, encrypted at rest. If the plugin cannot decrypt it, promotions and previews get a 403 until you set it again |
+| `apiKey` | Empty (off) | Shared secret for the promotion endpoints, encrypted at rest. [Set it with its own operation](#set-the-credential-and-the-api-key). If the plugin cannot decrypt it, promotions and previews get a 403 until you set it again |
 | `driftBranchPattern` | Empty (off) | Branch for [manual edits on production](using-git-sync.md#track-manual-edits-on-production). Takes the same tokens |
 | `remoteName` | `origin` | Name of the Git remote |
 | `pushRetryCount` | `3` | Number of push attempts. The plugin always makes at least one. If all fail, it undoes the commit |
@@ -57,16 +57,40 @@ The last four settings (Channels, Code Templates, Global Scripts and Channel Gro
 | `lastPromotedCommit` | None | The plugin sets this after each clean promotion |
 | `unfinishedImports` | None | The plugin lists [what an import did not finish](#what-an-import-leaves-unfinished) here. Do not edit it |
 
-**Saving the settings panel clears every property in this table except the last two.** That turns off the API key check and drift tracking, so set those properties again after you save the panel. The plugin keeps `lastPromotedCommit` and `unfinishedImports`, so the next import carries on from the last one.
-
-Set them through the standard OIE extension properties API:
+Saving the settings panel leaves these properties as they are. Except for `apiKey`, set them through the standard OIE extension properties API:
 
 - `GET /api/extensions/Git%20Sync/properties`
 - `PUT /api/extensions/Git%20Sync/properties`
 
-**Each `PUT` replaces the whole set.** A property you leave out returns to its default, even with `mergeProperties=true`. The exceptions are the stored credential, `lastPromotedCommit` and `unfinishedImports`, which the plugin keeps. It ignores any value that you send for the last two.
+A `PUT` changes only what you send, with or without `mergeProperties=true`:
 
-Read the current properties, change what you need and send them all back.
+| In the request | Result |
+|---|---|
+| The property has a value | The plugin stores it |
+| The property is empty | The plugin clears it. That includes `credentialPassword` and `apiKey` |
+| The property is missing | The plugin keeps the stored value |
+
+The plugin ignores any value that you send for `lastPromotedCommit` or `unfinishedImports`, because only an import changes them.
+
+If the plugin cannot store the settings safely, it keeps the earlier ones and returns an error.
+
+**If you restore a server configuration, restart OIE before you save these settings.** Until then, the plugin works with the settings from before the restore, and a save writes those back.
+
+### Set the credential and the API key
+
+Each secret has its own operation, which takes the value as the body of the request:
+
+```bash
+curl -X POST https://prod-oie:8443/api/extensions/gitsync/apiKey \
+  -u admin-user \
+  -H "X-Requested-With: XMLHttpRequest" \
+  -H "Content-Type: text/plain" \
+  --data-binary @api-key.txt
+```
+
+Use `/credential` in the same way for the Git password or token. The panel does this for you when you type a credential and save. `/credential/_clear` and `/apiKey/_clear` remove the stored value. None of these calls contacts the remote.
+
+**Do not send a new secret in the properties `PUT`.** The engine writes that request to its event log in clear, where it stays after the plugin has encrypted the stored value. You can send back an encrypted value that you read from the same server.
 
 ## Node roles
 
@@ -83,12 +107,24 @@ Test Connection and Reset Local Repo appear for every role. The role changes onl
 | Permission | Covers |
 |---|---|
 | View Status | Reading the status, log, pending changes and plugin properties |
-| Manage Settings | Changing plugin properties, committing, discarding, taking snapshots, testing the connection and resetting the clone |
+| Manage Settings | Changing plugin properties, the credential and the API key, committing, discarding, taking snapshots, testing the connection and resetting the clone |
 | Promote | Promoting and previewing |
 
 Assign pipeline service accounts the Promote permission only.
 
-**These permissions need an OIE extension that adds role-based access control (RBAC).** Without one, the engine lets every logged-in user call every endpoint. The plugin registers View Status and Manage Settings with the engine but not Promote, so check how your RBAC extension treats it.
+**Stock OIE enforces none of these permissions.** It lets every logged-in user call every endpoint. The plugin registers all three with the engine, and an extension that adds role-based access control (RBAC) has to enforce them.
+
+| With such an extension | What to know |
+|---|---|
+| The API key and Promote are separate | A new API key does not let anyone promote without the Promote permission. In stock OIE, any user can replace the key and then promote |
+| Manage Settings is as powerful as Promote | It can change the remote URL and base branch, and so what the next promotion imports. Give it only to people you trust with production |
+| Manage Settings covers every user's pending changes | See [Act on another user's changes](#act-on-another-users-changes) |
+
+### Act on another user's changes
+
+The `username` parameter of `/pending/commit` and `/pending/discard` lets the caller act for someone else. A changed channel can then still reach Git if its editor is away. The commit has the editor as its author. The plugin adds a `Committed-by:` line with the caller's name to the message, and the engine's event log records both users.
+
+**The plugin cannot limit this to chosen users.** The engine checks only that the caller has Manage Settings, and stock OIE does not check that.
 
 ## Endpoints
 
@@ -102,6 +138,10 @@ Every endpoint is under `/api/extensions/gitsync/` and needs an OIE login.
 | POST | `/pending/discard?username=X` | Manage Settings | Discards the user's pending changes |
 | POST | `/_sync` | Manage Settings | Snapshot: exports every artefact to a `gitsync/fullsync/{date}` branch, or commits nothing if one fails |
 | GET | `/log?limit=50` | View Status | Recent sync log entries. The plugin keeps the last 500 until OIE restarts |
+| POST | `/credential` | Manage Settings | [Encrypts and stores](#set-the-credential-and-the-api-key) the Git password or token in the request body |
+| POST | `/credential/_clear` | Manage Settings | Removes the stored password or token |
+| POST | `/apiKey` | Manage Settings | Encrypts and stores the API key in the request body |
+| POST | `/apiKey/_clear` | Manage Settings | Removes the API key, which turns the check off |
 | POST | `/_testConnection` | Manage Settings | Tests the connection to the remote |
 | POST | `/_resetLocalRepo` | Manage Settings | Deletes the local clone and every pending change, then clones again |
 | POST | `/promote` | Promote | Imports every artefact type from Git |

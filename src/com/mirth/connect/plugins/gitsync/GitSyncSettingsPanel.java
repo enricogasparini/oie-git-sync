@@ -21,8 +21,8 @@ import java.awt.Color;
 import java.awt.Font;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
-import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.swing.BorderFactory;
@@ -89,8 +89,13 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
   private JLabel credentialUsernameLabel;
   private JLabel credentialPasswordLabel;
 
+  private JCheckBox removeCredentialCheckBox;
+
   /** True if the server reported a stored credential on the last refresh. */
   private boolean hasStoredPassword;
+
+  /** True if the server asked for an API key with each import at the last refresh. */
+  private boolean apiKeyRequired;
 
   // Commit
   private MirthTextField authorNameField;
@@ -223,6 +228,8 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     }
 
     final Properties propertiesToSave = getProperties();
+    final String newCredential = new String(credentialPasswordField.getPassword());
+    final boolean removeCredential = removeCredentialCheckBox.isSelected();
     final String workingId = parent.startWorking("Saving Git Sync settings...");
 
     SwingWorker<Void, Void> worker =
@@ -233,7 +240,16 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
           @Override
           public Void doInBackground() {
             try {
-              plugin.setPropertiesToServer(propertiesToSave);
+              GitSyncServletInterface servlet =
+                  parent.mirthClient.getServlet(GitSyncServletInterface.class);
+              // First, because saving the settings connects to the remote.
+              if (removeCredential) {
+                servlet.clearCredential();
+              } else if (!newCredential.isEmpty()) {
+                servlet.setCredential(newCredential);
+              }
+              // The panel does not show every setting, so leave the others as they are.
+              plugin.setPropertiesToServer(propertiesToSave, true);
               saved = true;
             } catch (Exception e) {
               parent.alertThrowable(parent, e);
@@ -249,11 +265,14 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
 
           @Override
           public void done() {
-            setSaveEnabled(false);
             parent.stopWorking(workingId);
             if (!saved) {
+              setSaveEnabled(true);
               return;
             }
+            showStoredCredential(
+                !removeCredential && (hasStoredPassword || !newCredential.isEmpty()));
+            setSaveEnabled(false);
             boolean pushed = serverPushes;
             serverPushes = GitSyncProperties.pushes(propertiesToSave);
             if (syncStatus != null) {
@@ -407,11 +426,38 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
   }
 
   /**
+   * Asks for the API key of this server, or returns null if the user cancels. The server cannot
+   * tell the console from a pipeline, because both sign in the same way, so both must send the key.
+   */
+  private String askForApiKey() {
+    JPasswordField field = new JPasswordField(30);
+    int response =
+        JOptionPane.showConfirmDialog(
+            parent,
+            new Object[] {"This server asks for its promotion API key with each import:", field},
+            "Promotion API key",
+            JOptionPane.OK_CANCEL_OPTION,
+            JOptionPane.QUESTION_MESSAGE);
+    return response == JOptionPane.OK_OPTION ? new String(field.getPassword()) : null;
+  }
+
+  /** Returns the header that carries the API key, or null if there is no key to send. */
+  static Map<String, List<String>> apiKeyHeader(String apiKey) {
+    return apiKey.isEmpty()
+        ? null
+        : Map.of(GitSyncServletInterface.API_KEY_HEADER, List.of(apiKey));
+  }
+
+  /**
    * Two-step import flow: preview first, then offer Apply.
    *
    * @param fresh if true, ignore lastPromotedCommit (Restore from Main)
    */
   private void runImport(boolean fresh) {
+    final String apiKey = apiKeyRequired ? askForApiKey() : "";
+    if (apiKey == null) {
+      return;
+    }
     final String workingId = parent.startWorking("Previewing changes...");
     final boolean isRestore = fresh;
 
@@ -426,7 +472,7 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
               req.setFresh(fresh);
               return parent
                   .mirthClient
-                  .getServlet(GitSyncServletInterface.class)
+                  .getServlet(GitSyncServletInterface.class, null, apiKeyHeader(apiKey))
                   .previewPromotion(req);
             } catch (Exception e) {
               parent.alertThrowable(parent, e);
@@ -454,7 +500,7 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
               }
 
               // Show preview dialog with Apply / Cancel
-              showImportPreviewDialog(result, isRestore);
+              showImportPreviewDialog(result, isRestore, apiKey);
             } catch (Exception e) {
               parent.alertThrowable(parent, e);
             }
@@ -463,7 +509,7 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     worker.execute();
   }
 
-  private void showImportPreviewDialog(PromotionResult preview, boolean fresh) {
+  private void showImportPreviewDialog(PromotionResult preview, boolean fresh, String apiKey) {
     String title = fresh ? "Restore from Main - Preview" : "Import from Git - Preview";
     JDialog dialog = new JDialog(parent, title, true);
     dialog.setLayout(new MigLayout("insets 12, fill, gap 6", "[grow,fill]", "[][grow,fill][][][]"));
@@ -514,7 +560,7 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     applyButton.addActionListener(
         e -> {
           dialog.dispose();
-          executeImport(fresh, deployCheckbox.isSelected());
+          executeImport(fresh, deployCheckbox.isSelected(), apiKey);
         });
 
     dialog.setVisible(true);
@@ -534,7 +580,7 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     return text.toString();
   }
 
-  private void executeImport(boolean fresh, boolean deploy) {
+  private void executeImport(boolean fresh, boolean deploy, String apiKey) {
     final String workingId = parent.startWorking("Importing from Git...");
     SwingWorker<PromotionResult, Void> worker =
         new SwingWorker<PromotionResult, Void>() {
@@ -546,7 +592,10 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
               req.setDryRun(false);
               req.setFresh(fresh);
               req.setDeploy(deploy);
-              return parent.mirthClient.getServlet(GitSyncServletInterface.class).promote(req);
+              return parent
+                  .mirthClient
+                  .getServlet(GitSyncServletInterface.class, null, apiKeyHeader(apiKey))
+                  .promote(req);
             } catch (Exception e) {
               parent.alertThrowable(parent, e);
               return null;
@@ -868,17 +917,9 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
       credentialTypeCombo.setSelectedItem(credType.name());
       credentialUsernameField.setText(
           properties.getProperty(GitSyncProperties.CREDENTIAL_USERNAME, ""));
-      // Never round-trip the stored credential to the client. The server preserves
-      // the existing value on save when this field is left blank.
-      credentialPasswordField.setText("");
-      hasStoredPassword =
-          !properties.getProperty(GitSyncProperties.CREDENTIAL_PASSWORD, "").isEmpty();
-      credentialPasswordField.setToolTipText(
-          hasStoredPassword
-              ? "A credential is stored. Leave blank to keep the existing value, "
-                  + "or enter a new value to replace it."
-              : "Enter your HTTPS token or password.");
-      updateCredentialFieldVisibility();
+      showStoredCredential(
+          !properties.getProperty(GitSyncProperties.CREDENTIAL_PASSWORD, "").isEmpty());
+      apiKeyRequired = !properties.getProperty(GitSyncProperties.API_KEY, "").isEmpty();
 
       authorNameField.setText(
           properties.getProperty(
@@ -909,6 +950,20 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     }
   }
 
+  /** Empties the credential field. The panel shows only whether the server has a credential. */
+  private void showStoredCredential(boolean stored) {
+    hasStoredPassword = stored;
+    credentialPasswordField.setText("");
+    credentialPasswordField.setToolTipText(
+        stored
+            ? "A credential is stored. Leave blank to keep the existing value, "
+                + "or enter a new value to replace it."
+            : "Enter your HTTPS token or password.");
+    removeCredentialCheckBox.setSelected(false);
+    updateCredentialFieldVisibility();
+  }
+
+  /** Returns the settings that the panel shows, except the credential, which goes separately. */
   private Properties getProperties() {
     Properties properties = new Properties();
     properties.setProperty(GitSyncProperties.ENABLED, String.valueOf(enabledCheckBox.isSelected()));
@@ -923,15 +978,6 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
         GitSyncProperties.CREDENTIAL_TYPE, (String) credentialTypeCombo.getSelectedItem());
     properties.setProperty(
         GitSyncProperties.CREDENTIAL_USERNAME, credentialUsernameField.getText());
-    // Send blank if the user didn't type anything — the server preserves the existing value in that
-    // case.
-    char[] typed = credentialPasswordField.getPassword();
-    try {
-      properties.setProperty(
-          GitSyncProperties.CREDENTIAL_PASSWORD, typed.length == 0 ? "" : new String(typed));
-    } finally {
-      Arrays.fill(typed, '\0');
-    }
     properties.setProperty(GitSyncProperties.COMMIT_AUTHOR_NAME, authorNameField.getText());
     properties.setProperty(GitSyncProperties.COMMIT_AUTHOR_EMAIL, authorEmailField.getText());
     properties.setProperty(
@@ -959,15 +1005,37 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
       parent.alertError(parent, "Branch name is required.");
       return false;
     }
-    CredentialType credType = CredentialType.parse((String) credentialTypeCombo.getSelectedItem());
-    if (credType.requiresUsernamePassword()
-        && credentialPasswordField.getPassword().length == 0
-        && !hasStoredPassword) {
-      parent.alertError(
-          parent, "Credential password/token is required for the selected authentication type.");
+    String problem =
+        credentialProblem(
+            remoteUrlField.getText(),
+            CredentialType.parse((String) credentialTypeCombo.getSelectedItem()),
+            credentialPasswordField.getPassword().length > 0,
+            hasStoredPassword,
+            removeCredentialCheckBox.isSelected());
+    if (!problem.isEmpty()) {
+      parent.alertError(parent, problem);
       return false;
     }
     return true;
+  }
+
+  /** Returns why the credential settings cannot be saved, or an empty string. */
+  static String credentialProblem(
+      String remoteUrl, CredentialType type, boolean typed, boolean stored, boolean remove) {
+    if (RemoteUrl.parse(remoteUrl).hasSecret()) {
+      return "Take the user name, token or password out of the remote URL. Enter them under"
+          + " Authentication instead, where the server encrypts the token or password.";
+    }
+    if (remove && typed) {
+      return "Enter a new password or token, or remove the stored one, but not both.";
+    }
+    if (type.requiresUsernamePassword() && remove) {
+      return "Change the authentication type before you remove the stored password or token.";
+    }
+    if (type.requiresUsernamePassword() && !typed && !stored) {
+      return "Credential password/token is required for the selected authentication type.";
+    }
+    return "";
   }
 
   private void markDirty() {
@@ -983,6 +1051,7 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     credentialUsernameField.setVisible(showUsernamePassword);
     credentialPasswordLabel.setVisible(showUsernamePassword);
     credentialPasswordField.setVisible(showUsernamePassword);
+    removeCredentialCheckBox.setVisible(hasStoredPassword);
   }
 
   private DocumentListener changeListener =
@@ -1086,6 +1155,10 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     credentialPasswordLabel = new JLabel("Password / Token:");
     credentialPasswordField = new JPasswordField();
     credentialPasswordField.getDocument().addDocumentListener(changeListener);
+
+    removeCredentialCheckBox = new JCheckBox("Remove the stored password or token");
+    removeCredentialCheckBox.setBackground(UIConstants.BACKGROUND_COLOR);
+    removeCredentialCheckBox.addActionListener(e -> markDirty());
 
     // Commit
     authorNameField = new MirthTextField();
@@ -1218,6 +1291,7 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     credPanel.add(credentialUsernameField, "wrap");
     credPanel.add(credentialPasswordLabel);
     credPanel.add(credentialPasswordField, "wrap");
+    credPanel.add(removeCredentialCheckBox, "span 2, left, wrap");
 
     add(credPanel, "span 2, growx, wrap para");
 
