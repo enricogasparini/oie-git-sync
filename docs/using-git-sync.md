@@ -99,7 +99,7 @@ A snapshot also removes from that branch any channel, library, group or script t
 ## Import from Git
 
 1. Click **Import from Git**. The plugin fetches the base branch and lists what would change.
-2. Review the preview. `REMOVE` means that Git no longer has the artefact, so the import deletes it from this node. Any errors and warnings appear below the list.
+2. Review the preview. `REMOVE` means that Git no longer has the artefact, so the import deletes it from this node. It leaves a deployed channel in place and gives a warning. Any errors and warnings appear below the list.
 3. Tick **Deploy channels after import** if you want the plugin to deploy them. It deploys the channels that imported, even if another part of the import failed.
 4. Click **Apply**. The import overwrites any local edits to the listed items. It skips any code template that has no code in Git.
 5. Set a value for any new configuration map keys, which arrive empty.
