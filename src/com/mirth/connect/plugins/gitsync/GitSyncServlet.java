@@ -14,6 +14,7 @@ import com.mirth.connect.server.api.MirthServlet;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.List;
+import java.util.function.Consumer;
 import javax.servlet.http.HttpServletRequest;
 import javax.ws.rs.core.Context;
 import javax.ws.rs.core.Response;
@@ -77,6 +78,35 @@ public class GitSyncServlet extends MirthServlet implements GitSyncServletInterf
   }
 
   @Override
+  public void setCredential(String credential) {
+    storeSecret(credential, GitSyncPlugin.getInstance()::setCredential);
+  }
+
+  @Override
+  public void clearCredential() {
+    storeSecret(null, value -> GitSyncPlugin.getInstance().clearCredential());
+  }
+
+  @Override
+  public void setApiKey(String apiKey) {
+    storeSecret(apiKey, GitSyncPlugin.getInstance()::setApiKey);
+  }
+
+  @Override
+  public void clearApiKey() {
+    storeSecret(null, value -> GitSyncPlugin.getInstance().clearApiKey());
+  }
+
+  private static void storeSecret(String value, Consumer<String> store) {
+    try {
+      store.accept(value);
+    } catch (Exception e) {
+      logger.error("Could not change a stored secret", e);
+      throw new MirthApiException(e);
+    }
+  }
+
+  @Override
   public PromotionResult promote(PromotionRequest request) {
     validateApiKey();
     try {
@@ -114,13 +144,13 @@ public class GitSyncServlet extends MirthServlet implements GitSyncServletInterf
     if (configuredKey == null || configuredKey.isEmpty()) {
       logger.error(
           "Refused a promotion request: an API key is configured but could not be decrypted. "
-              + "Set the apiKey property again to recover.");
+              + "Set the API key again to recover.");
       throw new MirthApiException(
           Response.status(Response.Status.FORBIDDEN)
               .entity("The API key check could not be completed. See the server log.")
               .build());
     }
-    String provided = request.getHeader("X-GitSync-API-Key");
+    String provided = request.getHeader(API_KEY_HEADER);
     boolean valid =
         provided != null
             && MessageDigest.isEqual(

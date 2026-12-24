@@ -244,7 +244,8 @@ class GitSyncPluginTest {
             appender.start();
             context.getRootLogger().addAppender(appender);
             Configurator.setLevel(GitSyncPlugin.class.getName(), Level.WARN);
-            try {
+            try (var factory = mockStatic(ControllerFactory.class,
+                    org.mockito.Mockito.RETURNS_DEEP_STUBS)) {
                 props = (Properties) props.clone();
                 props.setProperty(GitSyncProperties.PUSH_ENABLED, "true");
                 plugin.update(props);
@@ -258,7 +259,10 @@ class GitSyncPluginTest {
             }
 
             props.setProperty(GitSyncProperties.ENABLED, "false");
-            plugin.update(props);
+            try (var factory = mockStatic(ControllerFactory.class,
+                    org.mockito.Mockito.RETURNS_DEEP_STUBS)) {
+                plugin.update(props);
+            }
             assertEquals("", plugin.getStatus().unpushedWarning());
         }
 
@@ -332,63 +336,52 @@ class GitSyncPluginTest {
     @DisplayName("update() credential save policy")
     class UpdateCredentialPolicy {
 
-        @Test
-        void blankIncomingPasswordPreservesPreviousStoredValue() {
-            Properties initial = baseProperties();
-            initial.setProperty(GitSyncProperties.CREDENTIAL_TYPE, CredentialType.HTTPS_TOKEN.name());
-            initial.setProperty(GitSyncProperties.CREDENTIAL_PASSWORD, "{enc}oldCipher");
-            plugin.init(initial);
-
-            // Simulate the admin console sending back an empty password field
-            // (user didn't type anything because the existing value is still
-            // in place).
-            try (var mockedCc = mockStatic(com.mirth.connect.server.controllers.ControllerFactory.class,
-                    org.mockito.Mockito.RETURNS_DEEP_STUBS)) {
-                // The persist-back call to setPluginProperties is allowed to
-                // noop in the test — we're not asserting on it here.
-                Properties next = new Properties();
-                next.putAll(initial);
-                next.setProperty(GitSyncProperties.CREDENTIAL_PASSWORD, "");
+        /** Saves these settings on top of a stored credential, and returns what gets stored. */
+        private Properties saved(String stored, Consumer<Properties> change) throws Exception {
+            Encryptor encryptor = mock(Encryptor.class);
+            when(encryptor.encrypt("hunter2")).thenReturn("CIPHER");
+            ConfigurationController cc = mock(ConfigurationController.class);
+            when(cc.getEncryptor()).thenReturn(encryptor);
+            try (MockedStatic<ConfigurationController> mocked =
+                            mockStatic(ConfigurationController.class);
+                    var factory = mockStatic(ControllerFactory.class,
+                            org.mockito.Mockito.RETURNS_DEEP_STUBS)) {
+                mocked.when(ConfigurationController::getInstance).thenReturn(cc);
+                Properties initial = baseProperties();
+                initial.setProperty(GitSyncProperties.CREDENTIAL_TYPE,
+                        CredentialType.HTTPS_TOKEN.name());
+                initial.setProperty(GitSyncProperties.CREDENTIAL_PASSWORD, stored);
+                plugin.init(initial);
+                var extensions = ControllerFactory.getFactory().createExtensionController();
+                Properties database = new Properties();
+                org.mockito.Mockito.doAnswer(call -> {
+                    database.putAll(call.<Properties>getArgument(1));
+                    return null;
+                }).when(extensions).setPluginProperties(any(), any(), eq(true));
+                when(extensions.getPluginProperties(any(), any())).thenReturn(database);
+                Properties next = (Properties) initial.clone();
+                change.accept(next);
                 plugin.update(next);
-
-                // Read back via a fresh init — but that hits getPluginProperties
-                // which we can't stub cleanly. Instead, assert through the
-                // behaviour: a subsequent init with the previously-sanitised
-                // props should still round-trip the {enc} value.
+                var written = org.mockito.ArgumentCaptor.forClass(Properties.class);
+                org.mockito.Mockito.verify(
+                                ControllerFactory.getFactory().createExtensionController())
+                        .setPluginProperties(eq("Git Sync"), written.capture(), eq(true));
+                return written.getValue();
             }
-            // Most important: update() did not throw.
         }
 
         @Test
-        void plaintextIncomingPasswordIsEncryptedBeforePersisting() {
-            Properties initial = baseProperties();
-            initial.setProperty(GitSyncProperties.CREDENTIAL_TYPE, CredentialType.HTTPS_TOKEN.name());
-            initial.setProperty(GitSyncProperties.CREDENTIAL_PASSWORD, "");
-            plugin.init(initial);
+        void aSaveWithoutThePasswordKeepsTheStoredValue() throws Exception {
+            assertEquals("{enc}oldCipher",
+                    saved("{enc}oldCipher", p -> p.remove(GitSyncProperties.CREDENTIAL_PASSWORD))
+                            .getProperty(GitSyncProperties.CREDENTIAL_PASSWORD));
+        }
 
-            Encryptor encryptor = mock(Encryptor.class);
-            try {
-                when(encryptor.encrypt(anyString())).thenReturn("CIPHER");
-            } catch (Exception e) {
-                throw new AssertionError(e);
-            }
-            ConfigurationController cc = mock(ConfigurationController.class);
-            when(cc.getEncryptor()).thenReturn(encryptor);
-
-            try (MockedStatic<ConfigurationController> mocked =
-                         mockStatic(ConfigurationController.class);
-                 var mockedFactory = mockStatic(
-                         com.mirth.connect.server.controllers.ControllerFactory.class,
-                         org.mockito.Mockito.RETURNS_DEEP_STUBS)) {
-                mocked.when(ConfigurationController::getInstance).thenReturn(cc);
-
-                Properties next = new Properties();
-                next.putAll(initial);
-                next.setProperty(GitSyncProperties.CREDENTIAL_PASSWORD, "hunter2");
-                plugin.update(next);
-                // update() does not throw; verification of the encrypted
-                // form happens via CredentialStoreTest which is more direct.
-            }
+        @Test
+        void plaintextIncomingPasswordIsEncryptedBeforePersisting() throws Exception {
+            assertEquals("{enc}CIPHER",
+                    saved("", p -> p.setProperty(GitSyncProperties.CREDENTIAL_PASSWORD, "hunter2"))
+                            .getProperty(GitSyncProperties.CREDENTIAL_PASSWORD));
         }
     }
 

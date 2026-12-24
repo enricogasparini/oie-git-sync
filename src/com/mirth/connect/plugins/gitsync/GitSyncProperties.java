@@ -5,6 +5,7 @@
 package com.mirth.connect.plugins.gitsync;
 
 import java.util.Properties;
+import java.util.regex.Pattern;
 
 /**
  * Keys used for the plugin's persisted properties (OIE extension properties).
@@ -58,6 +59,17 @@ public final class GitSyncProperties {
 
   /** Artefacts that an import could not finish. Written and read by ImportState. */
   public static final String UNFINISHED_IMPORTS = "unfinishedImports";
+
+  // http and https URLs need no user in them, but an SSH URL does, such as git@host.
+  private static final Pattern URL_WITH_SECRET =
+      Pattern.compile("(?i)\\s*(https?://[^/]*@|ssh://[^/@:]*:[^/]*@).*");
+
+  /**
+   * Returns true if a remote URL holds a user name, token or password that does not belong in it.
+   */
+  public static boolean hasSecretInUrl(String url) {
+    return url != null && URL_WITH_SECRET.matcher(url).matches();
+  }
 
   /** Returns true if these properties turn both Git Sync and push on. */
   public static boolean pushes(Properties properties) {

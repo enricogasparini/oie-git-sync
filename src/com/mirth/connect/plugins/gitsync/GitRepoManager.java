@@ -84,6 +84,10 @@ public class GitRepoManager {
   private int pushRetryCount = 3;
   private long pushRetryDelayMs = 2000;
   private CredentialsProvider credentialsProvider;
+
+  /** Why nothing may contact the remote, or null. */
+  private String remoteRefusal;
+
   private boolean remoteExpected;
 
   public GitRepoManager(Path repoPath) {
@@ -121,6 +125,7 @@ public class GitRepoManager {
           }
         }
       } else if (remoteUrl != null && !remoteUrl.isBlank()) {
+        requireRemoteAllowed();
         logger.info("Cloning from {} to {}", sanitiseUrl(remoteUrl), repoPath);
         Files.createDirectories(repoPath);
         git =
@@ -498,6 +503,7 @@ public class GitRepoManager {
    * knows about the remote, so first note which local branches the remote has already held in full.
    */
   private void fetchAndPrune() throws GitAPIException, IOException {
+    requireRemoteAllowed();
     recordPushedBranches();
     git.fetch()
         .setRemote(remoteName)
@@ -797,6 +803,7 @@ public class GitRepoManager {
       if (!hasRemote()) {
         throw new IllegalStateException("No remote configured");
       }
+      requireRemoteAllowed();
       var refs =
           git.lsRemote()
               .setRemote(remoteName)
@@ -1180,9 +1187,27 @@ public class GitRepoManager {
     }
   }
 
+  /** Stops every operation that would contact the remote, until the next credentials arrive. */
+  public void refuseRemote(String reason) {
+    gitLock.lock();
+    try {
+      remoteRefusal = reason;
+    } finally {
+      gitLock.unlock();
+    }
+  }
+
+  /** Throws if nothing may contact the remote. Every push follows a fetch, which asks first. */
+  private void requireRemoteAllowed() throws IOException {
+    if (remoteRefusal != null) {
+      throw new IOException(remoteRefusal);
+    }
+  }
+
   public void setCredentials(String username, String password) {
     gitLock.lock();
     try {
+      remoteRefusal = null;
       if (username != null && !username.isBlank()) {
         this.credentialsProvider = new UsernamePasswordCredentialsProvider(username, password);
       } else {

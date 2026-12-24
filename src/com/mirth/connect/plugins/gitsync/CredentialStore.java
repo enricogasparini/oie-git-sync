@@ -10,24 +10,24 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 /**
- * Encrypts credential material at rest using OIE's configured {@link Encryptor}.
+ * Encrypts secrets for storage, using OIE's configured {@link Encryptor}.
  *
- * <p>Values are tagged with the {@link #ENCRYPTED_PREFIX} so we can tell whether a stored value has
- * already been encrypted or is a fresh plaintext from the settings panel. This lets the save path
- * be idempotent: re-saving the form without editing the password does not re-encrypt or re-persist
- * anything.
- *
- * <p>OIE initialises its {@code Encryptor} during server startup; until then {@code
- * ConfigurationController.getEncryptor()} returns {@code null}. Calls made before that point fall
- * back to returning the original value and log a warning rather than throwing — the plugin
- * lifecycle is driven by OIE and we have no reliable way to block on encryptor availability.
+ * <p>Encrypted values carry the {@link #ENCRYPTED_PREFIX}, so that the plugin can tell them from
+ * clear text that an earlier version, a backup or a script stored. Nothing here ever returns a
+ * secret that it could not encrypt.
  */
 public final class CredentialStore {
 
   private static final Logger logger = LogManager.getLogger(CredentialStore.class);
 
-  /** Prefix marking a value as already encrypted, to make the save path idempotent. */
+  /** Prefix marking a value as encrypted. */
   public static final String ENCRYPTED_PREFIX = "{enc}";
+
+  /**
+   * Stands for a secret that was removed because it could not be encrypted. It can never be
+   * decrypted, so what it protects stays closed until someone sets the secret again.
+   */
+  public static final String UNREADABLE = ENCRYPTED_PREFIX;
 
   private CredentialStore() {}
 
@@ -37,55 +37,55 @@ public final class CredentialStore {
   }
 
   /**
-   * Encrypts a plaintext credential. If the value is already encrypted, it is returned unchanged.
-   * If the value is null or blank, it is returned as-is. If OIE's encryptor is not yet available,
-   * the plaintext is returned with a warning logged — this should only happen during very early
-   * startup.
+   * Encrypts a secret, whatever it looks like. Null and empty values are returned as they are.
+   *
+   * @throws IllegalStateException if the secret cannot be encrypted
    */
   public static String encrypt(String plaintext) {
-    if (plaintext == null || plaintext.isEmpty() || isEncrypted(plaintext)) {
+    if (plaintext == null || plaintext.isEmpty()) {
       return plaintext;
     }
     Encryptor encryptor = getEncryptor();
     if (encryptor == null) {
-      logger.warn(
-          "OIE encryptor not yet available; storing credential unencrypted. "
-              + "Re-save the Git Sync settings once the server has fully started.");
-      return plaintext;
+      throw new IllegalStateException(
+          "The server's encryption is not ready, so the plugin cannot store a secret. Try again"
+              + " once the server has started");
     }
+    String encrypted;
     try {
-      return ENCRYPTED_PREFIX + encryptor.encrypt(plaintext);
+      encrypted = encryptor.encrypt(plaintext);
     } catch (Exception e) {
-      logger.error(
-          "Failed to encrypt credential; falling back to plaintext. "
-              + "This is a bug — please report it.",
-          e);
-      return plaintext;
+      throw new IllegalStateException(
+          "The server could not encrypt the secret, so the plugin did not store it", e);
     }
+    if (encrypted == null || encrypted.isEmpty()) {
+      throw new IllegalStateException(
+          "The server could not encrypt the secret, so the plugin did not store it");
+    }
+    return ENCRYPTED_PREFIX + encrypted;
   }
 
   /**
-   * Decrypts a credential previously produced by {@link #encrypt(String)}. Values without the
-   * {@link #ENCRYPTED_PREFIX} are assumed to be plaintext (e.g. legacy stored values from before
-   * this class existed) and returned unchanged.
+   * Decrypts a stored secret. A value without the {@link #ENCRYPTED_PREFIX} is clear text and is
+   * returned as it is.
+   *
+   * @return the secret, or null if there is one but this server cannot read it
    */
   public static String decrypt(String value) {
-    if (value == null || value.isEmpty() || !isEncrypted(value)) {
+    if (!isEncrypted(value)) {
       return value;
     }
     Encryptor encryptor = getEncryptor();
     if (encryptor == null) {
-      logger.warn("OIE encryptor not yet available; cannot decrypt stored credential.");
-      return "";
+      logger.warn("OIE encryptor not yet available; cannot decrypt a stored secret.");
+      return null;
     }
     try {
-      return encryptor.decrypt(value.substring(ENCRYPTED_PREFIX.length()));
+      String secret = encryptor.decrypt(value.substring(ENCRYPTED_PREFIX.length()));
+      return secret == null || secret.isEmpty() ? null : secret;
     } catch (Exception e) {
-      logger.error(
-          "Failed to decrypt stored credential. "
-              + "Re-enter the credential in Settings > Git Sync to recover.",
-          e);
-      return "";
+      logger.error("Failed to decrypt a stored secret. Set it again to recover.", e);
+      return null;
     }
   }
 

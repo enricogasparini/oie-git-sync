@@ -1549,7 +1549,14 @@ class EngineRoundTripTest {
         var field = GitSyncPlugin.class.getDeclaredField("importState");
         field.setAccessible(true);
         ImportState.Store store = (ImportState.Store) field.get(target.plugin);
-        Thread save = new Thread(() -> target.plugin.update(changed));
+        ControllerFactory shared = ControllerFactory.getFactory();
+        Thread save = new Thread(() -> {
+            // A static mock covers one thread only.
+            try (var factory = mockStatic(ControllerFactory.class)) {
+                factory.when(ControllerFactory::getFactory).thenReturn(shared);
+                target.plugin.update(changed);
+            }
+        });
         store.update(state -> {
             startAndWait(save);
             state.imported(outcome);
@@ -1562,8 +1569,9 @@ class EngineRoundTripTest {
         doAnswer(call -> {
             startAndWait(record);
             waited.add(record.isAlive());
+            current.settings.putAll(call.<Properties>getArgument(1));
             return null;
-        }).when(extensions).setPluginProperties(any(), any());
+        }).when(extensions).setPluginProperties(any(), any(), eq(true));
         target.plugin.update(changed);
         record.join();
         assertEquals(List.of(true), waited);

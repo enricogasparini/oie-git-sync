@@ -48,6 +48,33 @@ class GitSyncSettingsPanelTest {
     }
 
     @Test
+    void theCredentialSettingsMustFitTogether() {
+        String url = "https://h.invalid/r.git";
+        CredentialType none = CredentialType.NONE;
+        CredentialType token = CredentialType.HTTPS_TOKEN;
+        // Typed, stored, remove.
+        assertEquals("", GitSyncSettingsPanel.credentialProblem(url, token, false, true, false));
+        assertEquals("", GitSyncSettingsPanel.credentialProblem(url, token, true, false, false));
+        assertEquals("", GitSyncSettingsPanel.credentialProblem(url, none, false, true, true));
+        assertTrue(GitSyncSettingsPanel.credentialProblem(url, token, false, false, false)
+                .contains("required"));
+        assertTrue(GitSyncSettingsPanel.credentialProblem(url, token, false, true, true)
+                .contains("before you remove"));
+        assertTrue(GitSyncSettingsPanel.credentialProblem(url, token, true, true, true)
+                .contains("not both"));
+        assertTrue(GitSyncSettingsPanel.credentialProblem(
+                        "https://dummy@h.invalid/r.git", token, false, true, false)
+                .contains("out of the remote URL"));
+    }
+
+    @Test
+    void theApiKeyGoesInTheHeaderOnlyIfThereIsOne() {
+        assertEquals(java.util.Map.of("X-GitSync-API-Key", List.of("dummy")),
+                GitSyncSettingsPanel.apiKeyHeader("dummy"));
+        org.junit.jupiter.api.Assertions.assertNull(GitSyncSettingsPanel.apiKeyHeader(""));
+    }
+
+    @Test
     void problemsListsErrorsBeforeWarnings() {
         PromotionResult result = new PromotionResult();
         assertEquals("", GitSyncSettingsPanel.problems(result));
