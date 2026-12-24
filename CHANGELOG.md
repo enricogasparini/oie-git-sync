@@ -17,11 +17,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   configured API key.
 
 ### Changed
+- A snapshot stops with an error if the server cannot load its code templates, or
+  holds one without code.
 - The plugin refuses to commit to the base branch if push is off and the clone
   has a remote, because it would lose the commit.
 - An import stops with an error if the configured base branch does not exist.
 
 ### Fixed
+- **Committed code template libraries now include the code.** Before, a commit of
+  a library wrote only the ID of each template, without its name or code.
+  Importing such a file removed the code from the target server. Snapshots were
+  not affected. If anyone has committed a library with an earlier version, take
+  a full snapshot after you upgrade, on the server that holds the correct code,
+  and merge it into the base branch.
+- An edit to the code of a template now becomes a pending change of its library.
+  Before, the plugin missed it unless the library changed too.
+- If the plugin cannot load the code of a template, it reports the failure and
+  keeps the earlier pending copy. It refuses to commit a library with code
+  missing, and first reloads any pending copy that an earlier version left
+  without code.
+- An import skips a template file that has no code, shows a warning, and leaves
+  the template on the target as it is.
 - If a push fails, or the remote rejects it, the plugin now reports the failure,
   undoes its local commit and keeps the pending changes. The next attempt
   commits them again on top of the latest remote branch.
