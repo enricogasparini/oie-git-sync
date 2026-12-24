@@ -60,7 +60,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The first clone runs in the background, so OIE starts and deploys its
   channels without waiting for the Git host.
 - A deletion stays pending, with an error, while another unmerged branch still
-  has the channel or library.
+  has the channel or library, or if merging your branch would leave it on the
+  base branch. The error says what to merge or delete.
 - The plugin refuses to save a node role that does not exist.
 - Commits name the configured commit author as the committer. Before, they
   named the service account and host of the server.

@@ -5,6 +5,13 @@
 package com.mirth.connect.plugins.gitsync;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 import org.eclipse.jgit.lib.CommitBuilder;
 import org.eclipse.jgit.lib.Constants;
 import org.eclipse.jgit.lib.ObjectId;
@@ -14,10 +21,15 @@ import org.eclipse.jgit.lib.Ref;
 import org.eclipse.jgit.lib.RefDatabase;
 import org.eclipse.jgit.lib.RefUpdate;
 import org.eclipse.jgit.lib.Repository;
+import org.eclipse.jgit.revwalk.RevCommit;
 import org.eclipse.jgit.revwalk.RevWalk;
+import org.eclipse.jgit.revwalk.filter.RevFilter;
+import org.eclipse.jgit.treewalk.TreeWalk;
 
 /** Checks and changes the branches of the local clone. The caller holds the lock on the clone. */
 final class Branches {
+
+  private static final Logger logger = LogManager.getLogger(Branches.class);
 
   private Branches() {}
 
@@ -87,6 +99,85 @@ final class Branches {
     try (RevWalk walk = new RevWalk(repo)) {
       return walk.isMergedInto(walk.parseCommit(commit), walk.parseCommit(tip));
     }
+  }
+
+  /**
+   * Returns true if {@code into} holds a path that is not on {@code from}, and merging {@code from}
+   * would not delete it. That is so if the two branches parted before {@code into} got the path.
+   */
+  static boolean staysAfterMerge(Repository repo, ObjectId from, ObjectId into, String path)
+      throws IOException {
+    try (RevWalk walk = new RevWalk(repo)) {
+      RevCommit source = walk.parseCommit(from);
+      RevCommit target = walk.parseCommit(into);
+      if (holds(repo, source, path) || !holds(repo, target, path)) {
+        return false;
+      }
+      walk.setRevFilter(RevFilter.MERGE_BASE);
+      walk.markStart(source);
+      walk.markStart(target);
+      RevCommit parted = walk.next();
+      return parted == null || !holds(repo, parted, path);
+    }
+  }
+
+  private static boolean holds(Repository repo, RevCommit commit, String path) throws IOException {
+    try (TreeWalk found = TreeWalk.forPath(repo, path, commit.getTree())) {
+      return found != null;
+    }
+  }
+
+  /** Returns the branches that hold a path and are not merged into {@code base}. */
+  static List<String> unmergedWith(
+      Repository repo, Map<String, ObjectId> tips, ObjectId base, String path) {
+    List<String> found = new ArrayList<>();
+    for (Map.Entry<String, ObjectId> tip : tips.entrySet()) {
+      try (RevWalk walk = new RevWalk(repo)) {
+        RevCommit commit = walk.parseCommit(tip.getValue());
+        if (holds(repo, commit, path) && !contains(repo, base, commit)) {
+          found.add(tip.getKey());
+        }
+      } catch (IOException e) {
+        // One damaged branch must not stop work on the others.
+        logger.warn(
+            "Could not read branch {}: {}", LogSanitiser.clean(tip.getKey()), e.getMessage());
+      }
+    }
+    return found;
+  }
+
+  /**
+   * Says why deletions stay pending and how to complete them.
+   *
+   * @param kept each deleted artefact, with the branches that still hold it
+   * @param hash the commit that was made, or null
+   */
+  static String explainKeptDeletions(
+      Map<String, List<String>> kept, String hash, String base, String target) {
+    List<String> details = new ArrayList<>();
+    Set<String> others = new TreeSet<>();
+    kept.forEach(
+        (name, branches) -> {
+          others.addAll(branches);
+          details.add(name + " is still on " + String.join(", ", branches));
+        });
+    List<String> steps = new ArrayList<>();
+    if (others.remove(base)) {
+      steps.add(
+          "Merge '" + base + "' into '" + target + "', or merge '" + target + "' and delete it");
+    }
+    if (!others.isEmpty()) {
+      steps.add("Merge or delete " + String.join(", ", others));
+    }
+    return (hash == null
+            ? "Nothing was committed"
+            : "Committed what changed (" + GitRepoManager.shortHash(hash) + ")")
+        + ". A deletion stays pending, because a merge would leave the artefact in Git or bring it"
+        + " back: "
+        + String.join("; ", details)
+        + ". "
+        + String.join(". ", steps)
+        + ". Then commit again. To drop the deletion, click Discard All";
   }
 
   /** Deletes what the clone remembers of the branches on the remote. */

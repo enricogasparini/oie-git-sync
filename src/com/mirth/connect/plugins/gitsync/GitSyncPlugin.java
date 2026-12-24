@@ -1011,21 +1011,38 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     // produced no diff, which still consumes the snapshot). Changes recorded by save hooks while
     // the Git operations were in flight are preserved for the next commit rather than wiped.
     // A deletion stays pending while another branch could still bring the artefact back.
-    Map<PendingChange, List<String>> kept = findUnfinishedDeletions(absent, targetBranch);
+    Map<PendingChange, List<String>> kept =
+        findUnfinishedDeletions(pending.getChanges(), absent, targetBranch);
     pendingTracker.clearPending(
         username, pending.getChanges().stream().filter(c -> !kept.containsKey(c)).toList());
     if (!kept.isEmpty()) {
-      throw keptDeletions(kept, hash);
+      Map<String, List<String>> named = new LinkedHashMap<>();
+      kept.forEach((c, branches) -> named.put(describe(artifactType(c), c.getName()), branches));
+      String reason = Branches.explainKeptDeletions(named, hash, baseBranch(), targetBranch);
+      status.recordFailure(reason);
+      logger.warn(LogSanitiser.clean(reason));
+      throw new IllegalStateException(reason);
     }
 
     return hash;
   }
 
+  /** Returns the deletions that a merge could undo or leave out, each with its branches. */
   private Map<PendingChange, List<String>> findUnfinishedDeletions(
-      List<PendingChange> absent, String targetBranch) throws IOException {
+      List<PendingChange> changes, List<PendingChange> absent, String targetBranch)
+      throws IOException {
     Map<PendingChange, List<String>> kept = new LinkedHashMap<>();
-    for (PendingChange change : absent) {
-      List<String> branches = repoManager.getOtherBranchesWith(pathOf(change), targetBranch);
+    for (PendingChange change : changes) {
+      if (change.getAction() != PendingChange.Action.DELETE) {
+        continue;
+      }
+      List<String> branches = new ArrayList<>();
+      if (absent.contains(change)) {
+        branches.addAll(repoManager.getOtherBranchesWith(pathOf(change), targetBranch));
+      }
+      if (repoManager.staysOnBase(pathOf(change), targetBranch)) {
+        branches.add(baseBranch());
+      }
       if (!branches.isEmpty()) {
         kept.put(change, branches);
       }
@@ -1033,26 +1050,9 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     return kept;
   }
 
-  private IllegalStateException keptDeletions(Map<PendingChange, List<String>> kept, String hash) {
-    List<String> details = new ArrayList<>();
-    kept.forEach(
-        (change, branches) ->
-            details.add(
-                describe(artifactType(change), change.getName())
-                    + " is still on "
-                    + String.join(", ", branches)));
-    String message =
-        (hash == null
-                ? "Nothing was committed. "
-                : "Committed the other changes (" + GitRepoManager.shortHash(hash) + "). ")
-            + "A deletion stays pending, because merging another branch would bring the artefact"
-            + " back: "
-            + String.join("; ", details)
-            + ". Merge that branch or delete it, then commit again. To drop the deletion, click"
-            + " Discard All";
-    status.recordFailure(message);
-    logger.warn(LogSanitiser.clean(message));
-    return new IllegalStateException(message);
+  private String baseBranch() {
+    return currentProperties.getProperty(
+        GitSyncProperties.BRANCH, GitSyncProperties.DEFAULT_BRANCH);
   }
 
   private static String pathOf(PendingChange change) {
@@ -1091,10 +1091,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
         .replace("{username}", username.toLowerCase().replaceAll("[^a-z0-9-]", "-"))
         .replace("{date}", LocalDate.now().toString())
         .replace("{environment}", environmentName)
-        .replace(
-            "{branch}",
-            currentProperties.getProperty(
-                GitSyncProperties.BRANCH, GitSyncProperties.DEFAULT_BRANCH))
+        .replace("{branch}", baseBranch())
         // No leading slash, no double slashes, no trailing slash
         .replaceAll("/+", "/")
         .replaceAll("^/|/$", "");

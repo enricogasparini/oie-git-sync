@@ -34,7 +34,7 @@ Find the message or state you see in the first column. The messages come from Gi
 | What you see | Cause and fix |
 |---|---|
 | A commit fails after several push attempts | Your changes stay pending. Fix the connection or token, then commit again |
-| `A deletion stays pending` | You deleted something that is still on the branch in the message, and merging that branch would bring it back. Merge or delete the branch, then commit again |
+| `A deletion stays pending` | You deleted something that would still be in Git after a merge. The message names each branch that holds it, and what to merge or delete. Do that, then commit again |
 | `Something else changed the local clone during the commit` | Another program, or a second server, uses the same folder. Give each server a folder of its own, then commit again |
 | `Git already has these changes, so there was nothing to commit` | The branch already has the same content, and the plugin has cleared the pending changes |
 | `Cannot lock` and `index.lock` | A server that stopped during a commit left the lock. Restart OIE, and the plugin removes it |

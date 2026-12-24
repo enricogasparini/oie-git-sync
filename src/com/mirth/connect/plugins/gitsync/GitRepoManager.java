@@ -1122,22 +1122,20 @@ public class GitRepoManager {
       tips.remove(branch);
       tips.remove(targetBranch);
       tips.remove("HEAD");
-      ObjectId base = remoteTip(branch);
-      List<String> found = new ArrayList<>();
-      for (Map.Entry<String, ObjectId> tip : tips.entrySet()) {
-        try (RevWalk walk = new RevWalk(repo)) {
-          RevCommit commit = walk.parseCommit(tip.getValue());
-          try (TreeWalk folderInTree = TreeWalk.forPath(repo, path, commit.getTree())) {
-            if (folderInTree != null && !contains(base, commit)) {
-              found.add(tip.getKey());
-            }
-          }
-        } catch (IOException e) {
-          // One damaged branch must not stop work on the others.
-          logger.warn("Could not read branch {}: {}", tip.getKey(), e.getMessage());
-        }
-      }
-      return found;
+      return Branches.unmergedWith(repo, tips, remoteTip(branch), path);
+    } finally {
+      gitLock.unlock();
+    }
+  }
+
+  /** Returns true if the base branch keeps a folder even after a merge of the target branch. */
+  public boolean staysOnBase(String path, String targetBranch) throws IOException {
+    gitLock.lock();
+    try {
+      Repository repo = git.getRepository();
+      Ref local = repo.exactRef("refs/heads/" + targetBranch);
+      ObjectId target = local == null ? remoteTip(targetBranch) : local.getObjectId();
+      return Branches.staysAfterMerge(repo, target, remoteTip(branch), path);
     } finally {
       gitLock.unlock();
     }

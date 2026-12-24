@@ -457,7 +457,7 @@ class RepositorySafetyTest {
                     () -> plugin.commitPending("alice", "Day 2"));
             assertTrue(kept.getMessage().contains("'Orders' is still on day1/alice"),
                     kept.getMessage());
-            assertTrue(kept.getMessage().startsWith("Committed the other changes"));
+            assertTrue(kept.getMessage().startsWith("Committed what changed"));
             List<PendingChange> pending = plugin.getPending("alice").getChanges();
             assertEquals(List.of("X"), pending.stream().map(PendingChange::getId).toList());
 
@@ -469,6 +469,157 @@ class RepositorySafetyTest {
                 }
             }
             plugin.commitPending("alice", "Day 2");
+            assertTrue(plugin.getPending("alice").isEmpty());
+        } finally {
+            plugin.stop();
+        }
+    }
+
+    // --- Deletions that a merge of the target branch would not carry ---
+
+    private GitSyncPlugin startPlugin(boolean push) {
+        GitSyncPlugin plugin = new GitSyncPlugin();
+        Properties settings = settings(plugin);
+        settings.setProperty(GitSyncProperties.PUSH_ENABLED, String.valueOf(push));
+        plugin.init(settings);
+        plugin.start();
+        plugin.awaitClone();
+        return plugin;
+    }
+
+    private void deleteOrders() throws Exception {
+        new PendingChangeTracker(clone).recordDelete("alice", PendingChange.Type.CHANNEL, "X",
+                "Orders", true);
+    }
+
+    /** Runs Git commands in the work tree of another person. */
+    private void git(String... commands) throws Exception {
+        gitIn(work, commands);
+    }
+
+    private static void gitIn(Path folder, String... commands) throws Exception {
+        try (Git git = Git.open(folder.toFile())) {
+            var repo = git.getRepository();
+            for (String command : commands) {
+                String[] words = command.split(" ");
+                switch (words[0]) {
+                    case "fetch" -> git.fetch().setRemoveDeletedRefs(true).call();
+                    case "checkout" -> git.checkout().setName(words[1])
+                            .setCreateBranch(repo.exactRef("refs/heads/" + words[1]) == null)
+                            .setStartPoint(words.length > 2 ? words[2] : null).call();
+                    case "add" -> {
+                        write(folder, words[1], words[1]);
+                        git.add().addFilepattern(".").call();
+                        git.commit().setMessage(command).setSign(false).call();
+                    }
+                    case "merge" -> assertTrue(git.merge().include(repo.resolve(words[1])).call()
+                            .getMergeStatus().isSuccessful(), command);
+                    case "push" -> git.push().add(words[1]).call();
+                    case "delete" -> git.branchDelete().setBranchNames(words[1]).setForce(true)
+                            .call();
+                    default -> throw new IllegalArgumentException(command);
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true, merge", "true, delete", "false, merge", "false, delete"})
+    void aDeletionStaysPendingWhileOnlyTheBaseBranchHasTheChannel(boolean push, String advice)
+            throws Exception {
+        manager.setPushEnabled(push);
+        manager.init(url);
+        commit("day2/alice", "channels/A/channel.xml");
+        manager.close();
+        git("add channels/X/channel.xml", "push HEAD:refs/heads/main");
+        GitSyncPlugin plugin = startPlugin(push);
+        try (var factory = mockStatic(ControllerFactory.class, RETURNS_DEEP_STUBS)) {
+            deleteOrders();
+            for (int attempt = 0; attempt < 2; attempt++) {
+                IllegalStateException kept = assertThrows(IllegalStateException.class,
+                        () -> plugin.commitPending("alice", "Remove"));
+                assertTrue(kept.getMessage().contains("'Orders' is still on main"),
+                        kept.getMessage());
+                assertTrue(kept.getMessage().contains("Merge 'main' into 'day2/alice'"),
+                        kept.getMessage());
+                assertEquals(1, plugin.getPending("alice").getChanges().size());
+            }
+
+            // Do what the message says.
+            if (push && advice.equals("merge")) {
+                git("fetch", "checkout day2/alice origin/day2/alice", "merge origin/main",
+                        "push day2/alice");
+            } else if (push) {
+                try (Git remote = Git.open(bare.toFile())) {
+                    remote.branchDelete().setBranchNames("day2/alice").setForce(true).call();
+                }
+            } else if (advice.equals("merge")) {
+                gitIn(clone, "checkout day2/alice", "merge origin/main", "checkout main");
+            } else {
+                gitIn(clone, "delete day2/alice");
+            }
+            assertNotNull(plugin.commitPending("alice", "Remove"));
+            assertTrue(plugin.getPending("alice").isEmpty());
+            assertMergeRemovesOrders(push);
+        } finally {
+            plugin.stop();
+        }
+    }
+
+    private void assertMergeRemovesOrders(boolean push) throws Exception {
+        if (push) {
+            git("fetch", "checkout check origin/main", "merge origin/day2/alice");
+        } else {
+            gitIn(clone, "checkout check origin/main", "merge day2/alice");
+        }
+        assertFalse(Files.exists((push ? work : clone).resolve("channels/X/channel.xml")));
+    }
+
+    @Test
+    void aDeletionStaysPendingIfBothBranchesAddedTheChannel() throws Exception {
+        manager.init(url);
+        commit("day2/alice", "channels/X/channel.xml");
+        manager.close();
+        git("add channels/X/channel.xml", "push HEAD:refs/heads/main");
+        GitSyncPlugin plugin = startPlugin(true);
+        try (var factory = mockStatic(ControllerFactory.class, RETURNS_DEEP_STUBS)) {
+            deleteOrders();
+            IllegalStateException kept = assertThrows(IllegalStateException.class,
+                    () -> plugin.commitPending("alice", "Remove"));
+            assertTrue(kept.getMessage().contains("Merge 'main' into 'day2/alice'"),
+                    kept.getMessage());
+            git("fetch", "checkout day2/alice origin/day2/alice", "merge origin/main",
+                    "push day2/alice");
+            assertNotNull(plugin.commitPending("alice", "Remove"));
+            assertTrue(plugin.getPending("alice").isEmpty());
+            assertMergeRemovesOrders(true);
+        } finally {
+            plugin.stop();
+        }
+    }
+
+    @Test
+    void aDeletionThatTheTargetBranchAlreadyCarriesIsDone() throws Exception {
+        git("add channels/X/channel.xml", "push HEAD:refs/heads/main");
+        GitSyncPlugin plugin = startPlugin(true);
+        try (var factory = mockStatic(ControllerFactory.class, RETURNS_DEEP_STUBS)) {
+            deleteOrders();
+            assertNotNull(plugin.commitPending("alice", "Remove"));
+            deleteOrders();
+            assertNull(plugin.commitPending("alice", "Remove again"));
+            assertTrue(plugin.getPending("alice").isEmpty());
+            assertMergeRemovesOrders(true);
+        } finally {
+            plugin.stop();
+        }
+    }
+
+    @Test
+    void aDeletionOfAChannelThatGitNeverHadIsDone() throws Exception {
+        GitSyncPlugin plugin = startPlugin(true);
+        try (var factory = mockStatic(ControllerFactory.class, RETURNS_DEEP_STUBS)) {
+            deleteOrders();
+            assertNull(plugin.commitPending("alice", "Remove"));
             assertTrue(plugin.getPending("alice").isEmpty());
         } finally {
             plugin.stop();
