@@ -49,12 +49,12 @@ The `<warnings>` element names two kinds of problem, and neither makes a promoti
 Check what `overwrite` and `deploy` do before you send the request:
 
 - **`overwrite` is `true` if you leave it out.** With `false`, the import keeps any channel that may have local edits and reports an error for it. The [reference](reference.md#how-an-import-finds-local-edits) says how it decides. It also fails for any changed library, code template or channel group whose revision number differs on the target, even if nobody edited it there.
-- **`deploy` set to `true` needs a clean import.** If any part of the import fails, the target deploys no channel and a warning says so. The channels that imported stay on the target, so [fix the errors and send the same request again](#check-the-result) to deploy them all. Warnings alone do not stop deployment.
+- **`deploy` set to `true` needs an import without failures.** If any part of the import fails, the target deploys no channel and a warning says so. The channels that imported stay on the target, so [fix the errors and send the same request again](#check-the-result) to deploy them all. Warnings do not stop deployment, and neither does a channel that the import keeps for its local edits.
 
-**One channel with a local edit stops deployment for the whole target.** With `overwrite` set to `false`, the import reports an error for that channel every time, so it deploys nothing until you settle the edit in one of these ways:
+**The import never deploys a channel that it keeps for its local edits.** The other channels still import and deploy. Every later import with `overwrite` set to `false` reports the same error, and returns `<success>false</success>`, until you settle the edit in one of these ways:
 
 - Commit the edit to Git and merge it, then promote again.
-- Replace it by sending `overwrite` as `true`. To replace that channel only, put its ID in [`channelIds`](reference.md#promotion-request), then promote again without `channelIds` to deploy the rest. The filter does not cover libraries and groups, so the first call also overwrites changed ones.
+- Replace it by sending `overwrite` as `true`. To replace that channel only, put its ID in [`channelIds`](reference.md#promotion-request), and set `deploy` to `true` to deploy it too. The filter does not cover libraries and groups, so this call also overwrites changed ones.
 
 This call imports the changes and deploys the channels:
 
@@ -77,7 +77,9 @@ The endpoint also accepts the fully qualified element name, `<com.mirth.connect.
 
 Look for `<success>true</success>` in the response, because a promotion that reports errors can still return HTTP 200. Both examples below do this.
 
-After an error, fix the cause with the help of [Troubleshooting](troubleshooting.md#imports-and-promotions), then promote again. The target remembers what the import did not finish, so the next run retries it. That includes channels that it saved but that do not run yet.
+`<success>false</success>` can also mean only that the import kept channels with local edits. In that case the response has as many errors as entries in `<keptChannelIds>`, and nothing else went wrong. If you use `overwrite` set to `false` in a pipeline, compare the two to tell a kept edit from a failure.
+
+After any other error, fix the cause with the help of [Troubleshooting](troubleshooting.md#imports-and-promotions), then promote again. The target remembers what the import did not finish, so the next run retries it. That includes channels that it saved but that do not run yet.
 
 You can fix such a channel on the target. The next run keeps your fix, unless Git has a newer version of the channel.
 

@@ -110,13 +110,13 @@ Every endpoint is under `/api/extensions/gitsync/` and needs an OIE login.
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `commitHash` | string | Tip of the base branch | Commit to promote from. The plugin resets the working tree to it, so the imported content matches the commit exactly. The request fails if the commit does not exist |
-| `deploy` | boolean | `false` | Deploys the channels that imported, and any that [still wait for deployment](#what-an-import-leaves-unfinished) after an earlier import. If the import has any error, it deploys none and adds a warning. The engine never deploys a disabled channel, or one that is not valid on the target |
-| `overwrite` | boolean | `true` | Replaces what the target holds. A request that leaves the field out gets the default. `false` keeps a channel that [may have local edits](#how-an-import-finds-local-edits) and reports an error for it. If a changed library, code template or channel group has different content and a different revision number on the target, `false` makes the import fail and import none of that type |
+| `deploy` | boolean | `false` | Deploys the channels that imported, and any that [still wait for deployment](#what-an-import-leaves-unfinished) after an earlier import. If any part of the import fails, it deploys none and adds a warning. A channel that `overwrite` kept is not a failure, but the import does not deploy it. The engine never deploys a disabled channel, or one that is not valid on the target |
+| `overwrite` | boolean | `true` | Replaces what the target holds. A request that leaves the field out gets the default. `false` keeps a channel that [may have local edits](#how-an-import-finds-local-edits), reports an error for it and lists it in `keptChannelIds`. If a changed library, code template or channel group has different content and a different revision number on the target, `false` makes the import fail and import none of that type |
 | `channelIds` | set | None | Channels to promote. None means all changed channels. It filters channels only, so changed libraries, groups, global scripts and the configuration map still import in full |
 | `dryRun` | boolean | `false` | Previews without applying |
 | `fresh` | boolean | `false` | Recovery mode: ignores `lastPromotedCommit` and imports everything in the commit. **Restore from Main** uses it |
 
-`lastPromotedCommit` moves on only when the import has no errors. A failed deployment does not hold it back. It also moves on after a clean promotion that used `channelIds`, so the next promotion does not pick up a channel that the filter left out, unless an earlier import had already failed to finish it.
+`lastPromotedCommit` moves on only when no part of the import fails. A failed deployment does not hold it back, and neither does a channel kept for its local edits. It also moves on after a clean promotion that used `channelIds`, so the next promotion does not pick up a channel that the filter left out. It does pick up a channel on the list below.
 
 ### What an import leaves unfinished
 
@@ -124,10 +124,11 @@ The plugin keeps a list of unfinished artefacts, and an import of something else
 
 | On the list | Comes off the list when |
 |---|---|
-| Every channel, library, group and script that an import with errors covered, including those it saved | An import that covers it has no errors |
+| Every channel, library, group and script that a failed import covered, including those it saved | No part of an import that covers it fails |
+| A channel that an import kept for its local edits, and any changed channel that the same import left out because of `channelIds` | An import replaces or removes it, or finds that its content now matches Git |
 | A channel saved by an import with `deploy` set to `true`, which now waits for deployment | The plugin sees that the target runs the saved version, or no longer has the channel, or will never deploy it |
 
-The next import covers the first kind even if Git has not changed since, so it can bring back a channel that someone has deleted from the target. It deploys the second kind only if `deploy` is `true`. Otherwise it adds a warning that names the channels still waiting.
+The next import covers the first two kinds even if Git has not changed since, so it can bring back a channel that someone has deleted from the target. It deploys the third kind only if `deploy` is `true`. Otherwise it adds a warning that names the channels still waiting.
 
 The import does not replace a channel on the list if an earlier import saved it and Git has not changed it since. It keeps the target's copy, with any fix made there. With `fresh`, it replaces the channel.
 
@@ -156,6 +157,7 @@ An import with `fresh` covers everything in the commit. Anything on the list tha
   <commitHash>abc123...</commitHash>
   <channelsImported>2</channelsImported>
   <channelsDeployed>2</channelsDeployed>
+  <keptChannelIds/>
   <records>
     <syncRecord>
       <artifactName>ADT Inbound</artifactName>
@@ -169,6 +171,11 @@ An import with `fresh` covers everything in the commit. Anything on the list tha
 ```
 
 The example leaves out some fields. Each record also has the artefact ID and type, commit hash, message, time and any error.
+
+| Field | Meaning |
+|---|---|
+| `success` | `true` if there are no errors. Everything that the request covers is on the target, and every channel to deploy runs, apart from what the warnings name |
+| `keptChannelIds` | The channels that the import left as they are because they may have local edits. Each one also has an error and a failed record, so `success` is `false`. If there are as many errors as kept channels, nothing failed |
 
 ## How each artefact type imports
 
@@ -197,7 +204,9 @@ The comparison ignores the revision number, because each server counts its own. 
 
 **A channel that someone put back by hand to the version last imported counts as unedited**, so the import replaces it. Any older version counts as an edit.
 
-If the channel matches neither, the import leaves it alone and reports an error. This also happens to a channel that nobody edited if the target has no record of importing it, such as after you save the settings panel or use `channelIds`. To accept the version in Git, send `overwrite` as `true`.
+If the channel matches neither, the import leaves it alone and reports an error. The other channels still import and deploy. This also happens to a channel that nobody edited if the target has no record of importing it, such as after you save the settings panel or use `channelIds`. To accept the version in Git, send `overwrite` as `true`.
+
+**The engine does not check a kept channel before it deploys one that depends on it.** The import deploys the dependent channel and adds a warning that names both, because the new version may not work with the kept one.
 
 **The check covers one server.** If several OIE servers share a database, an edit saved on another one during the import can still be lost. The same applies to an edit that a read-only database replica does not show yet.
 

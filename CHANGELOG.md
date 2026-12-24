@@ -25,9 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An import with `overwrite` set to false now keeps a channel that may have local
   edits, and reports an error so that a later import tries again. Before, it
   replaced or removed the channel. The default is still true.
-- An import with any error now deploys no channel, and a warning says so. Before,
-  it deployed the channels that had imported. To deploy them, fix the errors and
-  run the same import again.
+- The response of an import now lists those channels in `keptChannelIds`. They do
+  not stop the import of the other channels, or their deployment. A warning names
+  any deployed channel that depends on a kept one.
+- An import in which anything fails now deploys no channel, and a warning says so.
+  Before, it deployed the channels that had imported. To deploy them, fix the
+  errors and run the same import again.
 - An import with `deploy` set to true now asks the engine whether each channel
   runs the version that it saved, and reports an error for any that does not. That
   includes a channel that did not start, and one that the engine left out because
