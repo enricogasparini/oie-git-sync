@@ -31,6 +31,7 @@ import com.mirth.connect.plugins.gitsync.model.PromotionResult;
 import com.mirth.connect.plugins.gitsync.model.SyncRecord;
 import com.mirth.connect.plugins.gitsync.model.SyncRecord.Action;
 import com.mirth.connect.plugins.gitsync.model.SyncRecord.ArtifactType;
+import com.mirth.connect.plugins.gitsync.model.UnpushedBranch;
 import com.mirth.connect.server.controllers.ChannelController;
 import com.mirth.connect.server.controllers.CodeTemplateController;
 import com.mirth.connect.server.controllers.ConfigurationController;
@@ -52,6 +53,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.function.Consumer;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -159,6 +161,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
                 PromotionRequest.class,
                 PromotionResult.class,
                 SyncRecord.class,
+                UnpushedBranch.class,
               });
     } catch (Exception e) {
       logger.warn("Failed to register XStream aliases — XML may use fully-qualified names", e);
@@ -195,29 +198,55 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
 
   @Override
   public void update(Properties properties) {
+    boolean couldPush = currentProperties != null && GitSyncProperties.pushes(currentProperties);
     if (repoManager != null) {
       repoManager.close();
     }
 
     Properties sanitised = applyCredentialSavePolicy(properties);
-    currentProperties = sanitised;
+    // An import that is still running must not put the old settings back, in memory or stored.
+    synchronized (importState) {
+      keepImportState(sanitised);
+      currentProperties = sanitised;
+      // Persist the sanitised (encrypted credential, preserved-on-blank) properties back to OIE so
+      // the next read round-trips stable values.
+      try {
+        ControllerFactory.getFactory()
+            .createExtensionController()
+            .setPluginProperties(PLUGIN_POINT, sanitised);
+      } catch (Exception e) {
+        logger.warn("Failed to persist sanitised plugin properties", e);
+      }
+    }
     applyProperties(sanitised);
 
     if (enabled) {
       start();
-    }
-
-    // Persist the sanitised (encrypted credential, preserved-on-blank) properties
-    // back to OIE so the next read round-trips stable values.
-    try {
-      ControllerFactory.getFactory()
-          .createExtensionController()
-          .setPluginProperties(PLUGIN_POINT, sanitised);
-    } catch (Exception e) {
-      logger.warn("Failed to persist sanitised plugin properties", e);
+      if (!couldPush && GitSyncProperties.pushes(sanitised)) {
+        String warning = getStatus().unpushedWarning();
+        if (!warning.isEmpty()) {
+          logger.warn(LogSanitiser.clean(warning));
+        }
+      }
     }
 
     logger.info("Git Sync plugin configuration updated (enabled={})", enabled);
+  }
+
+  /** Keeps what the imports recorded. A client may send an old copy of it, or none. */
+  private void keepImportState(Properties incoming) {
+    if (currentProperties == null) {
+      return;
+    }
+    for (String key :
+        List.of(GitSyncProperties.LAST_PROMOTED_COMMIT, GitSyncProperties.UNFINISHED_IMPORTS)) {
+      String held = currentProperties.getProperty(key);
+      if (held == null) {
+        incoming.remove(key);
+      } else {
+        incoming.setProperty(key, held);
+      }
+    }
   }
 
   /**
@@ -534,6 +563,13 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       } catch (Exception e) {
         logger.debug("Could not get current branch", e);
       }
+      try {
+        status.setUnpushedBranches(repoManager.getUnpushedBranches());
+      } catch (Exception e) {
+        logger.warn("Could not look for commits that were never pushed", e);
+      }
+    } else {
+      status.setUnpushedBranches(new ArrayList<>());
     }
 
     // Total pending changes across all users
@@ -1079,24 +1115,12 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       throw new IllegalStateException("Git repository is not initialised");
     }
 
-    // Resolve the lastPromotedCommit (fresh mode ignores it)
-    String lastPromoted =
-        request.isFresh()
-            ? ""
-            : currentProperties.getProperty(GitSyncProperties.LAST_PROMOTED_COMMIT, "");
-
-    PromotionService svc = new PromotionService(repoManager, serializer);
-    PromotionResult result = svc.promote(request, lastPromoted);
-
-    // Persist the promoted commit for the next incremental diff — but only when every artefact
-    // imported cleanly. Advancing past a partial failure would drop the failed artefacts out of
-    // the next diff and silently never retry them.
-    if (!request.isDryRun() && result.isSuccess() && result.getCommitHash() != null) {
-      persistLastPromotedCommit(result.getCommitHash());
-    } else if (!request.isDryRun() && !result.isSuccess()) {
+    PromotionResult result =
+        new PromotionService(repoManager, serializer).promote(request, importState);
+    if (!request.isDryRun() && !result.isSuccess()) {
       logger.warn(
-          "Promotion completed with errors - lastPromotedCommit not advanced; "
-              + "failed artefacts will be retried on the next promotion");
+          "Promotion completed with errors - the next promotion tries the unfinished artefacts"
+              + " again");
     }
 
     // Audit log
@@ -1113,19 +1137,34 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     return result;
   }
 
-  private void persistLastPromotedCommit(String commitHash) {
-    try {
-      Properties props = new Properties();
-      props.putAll(currentProperties);
-      props.setProperty(GitSyncProperties.LAST_PROMOTED_COMMIT, commitHash);
-      currentProperties = props;
-      ControllerFactory.getFactory()
-          .createExtensionController()
-          .setPluginProperties(PLUGIN_POINT, props);
-    } catch (Exception e) {
-      logger.warn("Failed to persist lastPromotedCommit", e);
-    }
-  }
+  /** Keeps the state of the imports in the plugin's properties. */
+  private final ImportState.Store importState =
+      new ImportState.Store() {
+        /**
+         * False after a write that did not reach the database, so that the next one tries again.
+         */
+        private boolean stored = true;
+
+        @Override
+        public synchronized ImportState load() {
+          return ImportState.from(currentProperties);
+        }
+
+        @Override
+        public synchronized boolean update(Consumer<ImportState> change) {
+          ImportState state = load();
+          change.accept(state);
+          Properties props = new Properties();
+          props.putAll(currentProperties);
+          state.writeTo(props);
+          if (stored && props.equals(currentProperties)) {
+            return true;
+          }
+          currentProperties = props;
+          stored = ImportState.persist(props);
+          return stored;
+        }
+      };
 
   public List<SyncRecord> getSyncLog(int limit) {
     synchronized (syncLog) {

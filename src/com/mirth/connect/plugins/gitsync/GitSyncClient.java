@@ -13,6 +13,7 @@ import com.mirth.connect.plugins.gitsync.model.PendingChangeList;
 import com.mirth.connect.plugins.gitsync.model.PromotionRequest;
 import com.mirth.connect.plugins.gitsync.model.PromotionResult;
 import com.mirth.connect.plugins.gitsync.model.SyncRecord;
+import com.mirth.connect.plugins.gitsync.model.UnpushedBranch;
 
 public class GitSyncClient extends SettingsPanelPlugin {
 
@@ -39,6 +40,7 @@ public class GitSyncClient extends SettingsPanelPlugin {
                 PromotionRequest.class,
                 PromotionResult.class,
                 SyncRecord.class,
+                UnpushedBranch.class,
               });
     } catch (Exception ignored) {
       // If registration fails (e.g. the serializer is not yet initialised),

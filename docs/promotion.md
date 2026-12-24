@@ -39,7 +39,7 @@ curl -X POST https://prod-oie:8443/api/extensions/gitsync/promote/preview \
 
 **Check `<errors>` as well as the records**, because a preview can also return `<success>false</success>`. It reports each changed file that the target cannot read from Git.
 
-The `<warnings>` element names two kinds of problem, and neither makes a promotion fail:
+The `<warnings>` element can name these problems, and neither makes a promotion fail:
 
 - **A code template that has no code in Git.** The promotion skips it and leaves any copy on the target as it is. Before you promote again, [repair the files in Git](upgrading.md#repair-git-and-the-targets).
 - **A channel that is not valid on the target**, usually because the target lacks an extension. The promotion stores the channel but does not deploy it. If the target already has a working copy, this is an error instead.
@@ -48,8 +48,13 @@ The `<warnings>` element names two kinds of problem, and neither makes a promoti
 
 Check what `overwrite` and `deploy` do before you send the request:
 
-- **`overwrite` is `true` if you leave it out.** Setting it to `false` does not protect channels, so the import still replaces channel edits made on the target. With `false`, it also fails for any changed library, code template or channel group whose revision number differs on the target, even if nobody edited it there.
-- **`deploy` set to `true` does not wait for a clean import.** The target deploys the channels that imported, even if another part of the import failed.
+- **`overwrite` is `true` if you leave it out.** With `false`, the import keeps any channel that may have local edits and reports an error for it. The [reference](reference.md#how-an-import-finds-local-edits) says how it decides. It also fails for any changed library, code template or channel group whose revision number differs on the target, even if nobody edited it there.
+- **`deploy` set to `true` needs an import without failures.** If any part of the import fails, the target deploys no channel and a warning says so. The channels that imported stay on the target, so [fix the errors and send the same request again](#check-the-result) to deploy them all. Warnings do not stop deployment, and neither does a channel that the import keeps for its local edits.
+
+**The import never deploys a channel that it keeps for its local edits.** The other channels still import and deploy. Every later import with `overwrite` set to `false` reports the same error, and returns `<success>false</success>`, until you settle the edit in one of these ways:
+
+- Commit the edit to Git and merge it, then promote again.
+- Replace it by sending `overwrite` as `true`. To replace that channel only, put its ID in [`channelIds`](reference.md#promotion-request), and set `deploy` to `true` to deploy it too. The filter does not cover libraries and groups, so this call also overwrites changed ones.
 
 This call imports the changes and deploys the channels:
 
@@ -72,7 +77,15 @@ The endpoint also accepts the fully qualified element name, `<com.mirth.connect.
 
 Look for `<success>true</success>` in the response, because a promotion that reports errors can still return HTTP 200. Both examples below do this.
 
-After an error, fix the cause with the help of [Troubleshooting](troubleshooting.md#imports-and-promotions), then promote again. The target remembers the last commit that imported cleanly, so the next run retries the failed artefacts.
+`<success>false</success>` can also mean only that the import kept channels with local edits. In that case the response has as many errors as entries in `<keptChannelIds>`, and nothing else went wrong. If you use `overwrite` set to `false` in a pipeline, compare the two to tell a kept edit from a failure.
+
+After any other error, fix the cause with the help of [Troubleshooting](troubleshooting.md#imports-and-promotions), then promote again. The target remembers what the import did not finish, so the next run retries it. That includes channels that it saved but that do not run yet.
+
+You can fix such a channel on the target. The next run keeps your fix, unless Git has a newer version of the channel.
+
+A promotion with `channelIds` leaves the other changed and unfinished channels waiting, and a warning names them. They wait until you promote without `channelIds`.
+
+If the promotion changed a code template library, a warning can name deployed channels that still run the old code. [Deploy those channels again](reference.md#when-a-code-template-changes) when it suits you, because the promotion does not.
 
 ## Example: GitHub Actions
 

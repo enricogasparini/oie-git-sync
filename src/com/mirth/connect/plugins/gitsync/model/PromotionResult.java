@@ -19,9 +19,13 @@ public class PromotionResult implements Serializable {
   private boolean dryRun;
   private int channelsImported;
   private int channelsDeployed;
+  private List<String> keptChannelIds = new ArrayList<>();
   private List<SyncRecord> records = new ArrayList<>();
   private List<String> errors = new ArrayList<>();
   private List<String> warnings = new ArrayList<>();
+
+  /** Not part of the response. */
+  private transient boolean failed;
 
   public boolean isSuccess() {
     return success;
@@ -63,6 +67,18 @@ public class PromotionResult implements Serializable {
     this.channelsDeployed = channelsDeployed;
   }
 
+  /**
+   * Returns the channels that the import left as they are because they may have local edits. Each
+   * has one entry in the errors too.
+   */
+  public List<String> getKeptChannelIds() {
+    return keptChannelIds;
+  }
+
+  public void setKeptChannelIds(List<String> keptChannelIds) {
+    this.keptChannelIds = keptChannelIds;
+  }
+
   public List<SyncRecord> getRecords() {
     return records;
   }
@@ -93,6 +109,18 @@ public class PromotionResult implements Serializable {
 
   public void addError(String error) {
     errors.add(error);
+    failed = true;
+  }
+
+  /** Adds a channel that the import kept for its local edits. That is an error, but no failure. */
+  public void addKeptChannel(String channelId, String error) {
+    errors.add(error);
+    keptChannelIds.add(channelId);
+  }
+
+  /** Returns true if there was an error about anything other than a kept channel. */
+  public boolean hasFailure() {
+    return failed;
   }
 
   public void addWarning(String warning) {

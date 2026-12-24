@@ -6,6 +6,8 @@ package com.mirth.connect.plugins.gitsync;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.mirth.connect.donkey.model.channel.DeployedState;
+import com.mirth.connect.donkey.util.DonkeyElement;
 import com.mirth.connect.model.Channel;
 import com.mirth.connect.model.ChannelGroup;
 import com.mirth.connect.model.ChannelMetadata;
@@ -22,6 +24,7 @@ import com.mirth.connect.plugins.gitsync.model.PromotionResult;
 import com.mirth.connect.plugins.gitsync.model.SyncRecord;
 import com.mirth.connect.plugins.gitsync.model.SyncRecord.Action;
 import com.mirth.connect.plugins.gitsync.model.SyncRecord.ArtifactType;
+import com.mirth.connect.server.channel.ChannelTaskHandler;
 import com.mirth.connect.server.controllers.ChannelController;
 import com.mirth.connect.server.controllers.CodeTemplateController;
 import com.mirth.connect.server.controllers.ConfigurationController;
@@ -35,15 +38,22 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Stream;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.w3c.dom.Element;
+import org.w3c.dom.Node;
 
 /**
  * Encapsulates the Direction B (Git to OIE) promotion flow, extracted from GitSyncPlugin to keep
@@ -75,19 +85,33 @@ class PromotionService {
    * the working tree.
    *
    * @param request the promotion parameters
-   * @param lastPromotedCommit the commit hash from the previous promotion (empty or null for first
-   *     run)
+   * @param store what this server has imported so far
    * @return the result including per-artefact records, warnings, and errors
    */
-  PromotionResult promote(PromotionRequest request, String lastPromotedCommit) throws Exception {
+  PromotionResult promote(PromotionRequest request, ImportState.Store store) throws Exception {
     PromotionResult result = new PromotionResult();
     result.setDryRun(request.isDryRun());
 
-    Set<String> deployChannelIds =
-        repoManager.withRepoLock(() -> promoteUnderLock(request, lastPromotedCommit, result));
+    ChannelOutcome channels =
+        repoManager.withRepoLock(() -> promoteUnderLock(request, store, result));
 
-    if (!request.isDryRun() && request.isDeploy() && !deployChannelIds.isEmpty()) {
-      deployChannels(deployChannelIds, result);
+    if (!request.isDryRun()) {
+      boolean imported = !result.hasFailure();
+      Set<String> deployChannelIds =
+          request.isDeploy() && mayDeploy(result) ? channels.deployable() : Set.of();
+      if (!deployChannelIds.isEmpty()) {
+        ImportWarnings.addDependents(deployChannelIds, result);
+        deployChannels(deployChannelIds, channels, store, result);
+      } else if (request.isDeploy() && !channels.deployable().isEmpty()) {
+        result.addWarning(
+            "Deployment skipped: no channel was deployed, because part of the import failed. Fix"
+                + " the errors and run the same import again. It also deploys the channels that"
+                + " imported this time.");
+      }
+      ImportWarnings.addOldTemplates(channels.usingChangedTemplates, deployChannelIds, result);
+      // The other messages already cover what this import tried.
+      ImportWarnings.addUnfinished(
+          store.load(), channels.covered, imported ? deployChannelIds : channels.covered, result);
     }
 
     result.setSuccess(result.getErrors().isEmpty());
@@ -95,48 +119,209 @@ class PromotionService {
   }
 
   /**
+   * Decides whether an import may deploy the channels that it saved. Any failure stops all of them.
+   * An edited channel that overwrite=false kept is not a failure. Nothing else decides this.
+   */
+  private static boolean mayDeploy(PromotionResult result) {
+    return !result.hasFailure();
+  }
+
+  /**
    * The lock-held portion of the promotion flow. Resets the working tree to the requested commit
    * (or the remote tip of the base branch), detects changes, and previews or applies them. Returns
-   * the IDs of the channels that were actually imported and are eligible for deployment.
+   * what became of the channels.
    */
-  private Set<String> promoteUnderLock(
-      PromotionRequest request, String lastPromotedCommit, PromotionResult result)
-      throws Exception {
+  private ChannelOutcome promoteUnderLock(
+      PromotionRequest request, ImportState.Store store, PromotionResult result) throws Exception {
+    ImportState state = store.load();
     // Fetch and reset the working tree to the commit being promoted, so every file read below
     // belongs to that commit — not to whatever HEAD has since moved to.
     String targetCommit = repoManager.fetchAndReset(request.getCommitHash());
     result.setCommitHash(targetCommit);
 
+    startOverInAnotherRepository(state, targetCommit, request, store, result);
+
+    // Anyone may have deployed, removed or disabled a waiting channel since the last import.
+    Set<String> finished = withoutNeedForDeployment(state.toDeploy(), result);
+    state.deployed(finished);
+    if (!request.isDryRun() && !finished.isEmpty()) {
+      ImportWarnings.update(store, latest -> latest.deployed(finished), result);
+    }
+
     // Detect what changed
-    String fromCommit =
-        (lastPromotedCommit == null || lastPromotedCommit.isBlank()) ? null : lastPromotedCommit;
-    ChangedArtifacts changed = detectChanges(fromCommit, targetCommit);
+    ChangedArtifacts changed =
+        detectChanges(request.isFresh() ? null : state.lastCommit(), targetCommit);
+    if (!request.isFresh()) {
+      changed.channelIds.addAll(state.toRetry(ImportState.Kind.CHANNEL));
+      changed.channelIds.addAll(state.toDeploy());
+      changed.savedChannelIds.addAll(savedAsInGit(state, targetCommit));
+      changed.channelIds.removeAll(changed.savedChannelIds);
+      changed.libraryIds.addAll(state.toRetry(ImportState.Kind.LIBRARY));
+      changed.channelGroupIds.addAll(state.toRetry(ImportState.Kind.GROUP));
+      changed.globalScriptsChanged |= !state.toRetry(ImportState.Kind.SCRIPTS).isEmpty();
+    } else {
+      // It covers only what the commit holds, so a later import has to remove the rest.
+      changed.addLeftOut(detectChanges(state.lastCommit(), targetCommit), state);
+    }
 
     // Filter to requested channel IDs if specified. The filter applies to channels only; changed
     // libraries, groups, global scripts, and the config map are still imported in full.
     if (request.getChannelIds() != null && !request.getChannelIds().isEmpty()) {
+      // With fresh, the changes found above are not only those since the last import.
+      Set<String> leftOut = changed.leftOut.get(ImportState.Kind.CHANNEL);
+      leftOut.addAll(detectChanges(state.lastCommit(), targetCommit).channelIds);
+      leftOut.addAll(state.toRetry(ImportState.Kind.CHANNEL));
+      // Git may have a newer version of a channel that only waits for its deployment.
+      Set<String> waiting = state.toDeploy();
+      waiting.removeAll(savedAsInGit(state, targetCommit));
+      leftOut.addAll(waiting);
       changed.channelIds.retainAll(request.getChannelIds());
+      changed.savedChannelIds.retainAll(request.getChannelIds());
+      leftOut.removeAll(changed.byKind().get(ImportState.Kind.CHANNEL));
     }
+    ImportWarnings.addNotRemoved(changed.leftOut, result);
+    if (request.isDryRun()) {
+      ImportWarnings.addLeftOut(changed.leftOut.get(ImportState.Kind.CHANNEL), result);
+    }
+    ImportWarnings.addUnsafeIds(changed.unsafeIds, result);
+    warnFixedHere(changed.savedChannelIds, result);
 
-    if (changed.isEmpty()) {
-      result.setSuccess(true);
-      result.addWarning("No changes detected since last promotion.");
-      return Collections.emptySet();
+    boolean mayDeploySaved = request.isDeploy() || request.isDryRun();
+    if (changed.isEmpty() && (changed.savedChannelIds.isEmpty() || !mayDeploySaved)) {
+      if (changed.leftOut.values().stream().allMatch(Set::isEmpty)) {
+        result.addWarning("No changes detected since last promotion.");
+      }
+      ChannelOutcome none = new ChannelOutcome(changed);
+      if (!request.isDryRun()) {
+        record(none, changed, request, targetCommit, store, result);
+      }
+      return none;
     }
 
     logger.info(
-        "Promotion: {} channels, {} libraries, {} groups, globalScripts={} (dryRun={})",
+        "Promotion: {} channels, {} saved earlier, {} libraries, {} groups, globalScripts={}"
+            + " (dryRun={})",
         changed.channelIds.size(),
+        changed.savedChannelIds.size(),
         changed.libraryIds.size(),
         changed.channelGroupIds.size(),
         changed.globalScriptsChanged,
         request.isDryRun());
 
     if (request.isDryRun()) {
-      buildPreview(changed, targetCommit, result);
-      return Collections.emptySet();
+      buildPreview(changed, request, state, targetCommit, result);
+      return new ChannelOutcome(changed);
     }
-    return applyChanges(changed, request, targetCommit, result);
+    ChannelOutcome channels = applyChanges(changed, request, state, targetCommit, result);
+    record(channels, changed, request, targetCommit, store, result);
+    return channels;
+  }
+
+  /**
+   * Forgets the earlier imports if they came from another repository. A comparison with one of its
+   * commits would take every artefact that is not in this repository for a deletion.
+   */
+  private void startOverInAnotherRepository(
+      ImportState state,
+      String targetCommit,
+      PromotionRequest request,
+      ImportState.Store store,
+      PromotionResult result)
+      throws IOException {
+    String known = state.anyCommit();
+    if (known == null || repoManager.sharesHistory(known, targetCommit)) {
+      return;
+    }
+    Set<String> dropped = new TreeSet<>(state.toRetry(ImportState.Kind.CHANNEL));
+    dropped.addAll(state.toDeploy());
+    ImportWarnings.addOtherRepository(known, dropped, result);
+    state.startOver();
+    if (!request.isDryRun()) {
+      ImportWarnings.update(store, ImportState::startOver, result);
+    }
+  }
+
+  /** Names the channels that need no new import but no longer match Git. */
+  private void warnFixedHere(Set<String> savedChannelIds, PromotionResult result) {
+    ChannelController channelController = ControllerFactory.getFactory().createChannelController();
+    Set<String> ids = new TreeSet<>();
+    for (String id : savedChannelIds) {
+      try {
+        Channel inGit = serializer.deserializeChannel(channelDir(id).resolve("channel.xml"));
+        if (comparable(channelController.getChannelById(id)).isEqualNode(comparable(inGit))) {
+          continue;
+        }
+      } catch (Exception e) {
+        logger.warn("Could not compare channel {} with Git", id, e);
+      }
+      ids.add(id);
+    }
+    if (!ids.isEmpty()) {
+      result.addWarning(
+          "These channels differ from Git, or the import could not compare them, and it keeps the"
+              + " copies on this server: "
+              + String.join(", ", ids)
+              + ". Copy any changes into Git, or a later version from Git replaces them.");
+    }
+  }
+
+  /**
+   * Returns the listed channels that an earlier import saved from the version that Git still has.
+   * Importing them again would only undo what someone fixed on this server since.
+   */
+  private Set<String> savedAsInGit(ImportState state, String targetCommit) throws Exception {
+    ChannelController channelController = ControllerFactory.getFactory().createChannelController();
+    Map<String, Set<String>> changedSince = new HashMap<>();
+    Set<String> ids = new HashSet<>();
+    for (Map.Entry<String, String> copy : state.savedCopies().entrySet()) {
+      String commit = copy.getValue();
+      if (!changedSince.containsKey(commit)) {
+        changedSince.put(commit, channelsChangedSince(commit, targetCommit));
+      }
+      Set<String> changed = changedSince.get(commit);
+      if (changed != null
+          && !changed.contains(copy.getKey())
+          && channelController.getChannelById(copy.getKey()) != null) {
+        ids.add(copy.getKey());
+      }
+    }
+    return ids;
+  }
+
+  /** Returns the channels that Git changed since a commit, or null if it no longer has it. */
+  private Set<String> channelsChangedSince(String commit, String targetCommit) throws Exception {
+    try {
+      return extractIds(
+          repoManager.getChangedPaths(commit, targetCommit, "channels/"),
+          "channels",
+          false,
+          new HashSet<>());
+    } catch (IOException e) {
+      logger.warn("Could not read commit {} to look for changes: {}", commit, e.getMessage());
+      return null;
+    }
+  }
+
+  /** Records the import before its deployment, so that a crash in between does not lose it. */
+  private static void record(
+      ChannelOutcome channels,
+      ChangedArtifacts changed,
+      PromotionRequest request,
+      String commit,
+      ImportState.Store store,
+      PromotionResult result) {
+    Map<ImportState.Kind, Set<String>> covered = changed.byKind();
+    ImportState.Outcome outcome =
+        new ImportState.Outcome(
+            commit,
+            !result.hasFailure(),
+            request.isDeploy(),
+            covered,
+            channels.saved,
+            channels.notDeployable,
+            Set.copyOf(result.getKeptChannelIds()),
+            changed.leftOut);
+    ImportWarnings.update(store, state -> state.imported(outcome), result);
   }
 
   // ---------------------------------------------------------------------------
@@ -152,14 +337,19 @@ class PromotionService {
     List<String> channelGroupPaths =
         repoManager.getChangedPaths(fromCommit, targetCommit, "channel-groups/");
 
-    Set<String> channelIds = extractIds(channelPaths, "channels", false);
-    Set<String> libraryIds = extractIds(codeTmplPaths, "code-templates", false);
-    Set<String> groupIds = extractIds(channelGroupPaths, "channel-groups", true);
+    Set<String> unsafe = new TreeSet<>();
+    Set<String> channelIds = extractIds(channelPaths, "channels", false, unsafe);
+    Set<String> libraryIds = extractIds(codeTmplPaths, "code-templates", false, unsafe);
+    Set<String> groupIds = extractIds(channelGroupPaths, "channel-groups", true, unsafe);
 
-    return new ChangedArtifacts(channelIds, libraryIds, groupIds, !globalScriptPaths.isEmpty());
+    ChangedArtifacts changed =
+        new ChangedArtifacts(channelIds, libraryIds, groupIds, !globalScriptPaths.isEmpty());
+    changed.unsafeIds.addAll(unsafe);
+    return changed;
   }
 
-  private Set<String> extractIds(List<String> paths, String prefix, boolean stripXmlSuffix) {
+  private Set<String> extractIds(
+      List<String> paths, String prefix, boolean stripXmlSuffix, Set<String> unsafe) {
     Set<String> ids = new HashSet<>();
     for (String path : paths) {
       String[] parts = path.split("/");
@@ -174,6 +364,7 @@ class PromotionService {
           // A hostile or corrupt repository could carry IDs like ".." that would resolve outside
           // the artefact directories when used as path segments below.
           logger.warn("Skipping artefact with unsafe ID in Git path '{}'", path);
+          unsafe.add(prefix + "/" + parts[1]);
         }
       }
     }
@@ -184,23 +375,50 @@ class PromotionService {
   // Dry-run preview
   // ---------------------------------------------------------------------------
 
-  private void buildPreview(ChangedArtifacts changed, String targetCommit, PromotionResult result) {
-    previewChannels(changed.channelIds, targetCommit, result);
+  private void buildPreview(
+      ChangedArtifacts changed,
+      PromotionRequest request,
+      ImportState state,
+      String targetCommit,
+      PromotionResult result) {
+    previewChannels(changed.channelIds, request, state, targetCommit, result);
+    ChannelController channelController = ControllerFactory.getFactory().createChannelController();
+    for (String channelId : changed.savedChannelIds) {
+      String name = channelController.getChannelById(channelId).getName();
+      result.addRecord(
+          SyncRecord.success(ArtifactType.CHANNEL, Action.DEPLOY, channelId, name, targetCommit));
+    }
     previewCodeTemplateLibraries(changed.libraryIds, targetCommit, result);
     previewChannelGroups(changed.channelGroupIds, targetCommit, result);
     previewGlobalScripts(changed.globalScriptsChanged, targetCommit, result);
     result.setChannelsImported(changed.channelIds.size());
   }
 
-  private void previewChannels(Set<String> channelIds, String commit, PromotionResult result) {
+  private void previewChannels(
+      Set<String> channelIds,
+      PromotionRequest request,
+      ImportState state,
+      String commit,
+      PromotionResult result) {
+    ChannelController channelController = ControllerFactory.getFactory().createChannelController();
     for (String channelId : channelIds) {
       try {
         if (isGone(channelDir(channelId))) {
+          Channel existing = channelController.getChannelById(channelId);
+          if (!request.isOverwrite() && mayHoldEdits(existing, null, state)) {
+            refuse(Action.REMOVE, existing, result);
+            continue;
+          }
           result.addRecord(
               SyncRecord.success(
                   ArtifactType.CHANNEL, Action.REMOVE, channelId, channelId, commit));
         } else {
           Channel channel = readChannel(channelId, result);
+          if (!request.isOverwrite()
+              && mayHoldEdits(channelController.getChannelById(channelId), channel, state)) {
+            refuse(Action.PROMOTE, channel, result);
+            continue;
+          }
           result.addRecord(
               SyncRecord.success(
                   ArtifactType.CHANNEL, Action.PROMOTE, channelId, channel.getName(), commit));
@@ -312,6 +530,9 @@ class PromotionService {
       throw new IOException("its folder in Git has no channel.xml");
     }
     Channel channel = serializer.deserializeChannel(channelXml);
+    if (!channelId.equals(channel.getId())) {
+      throw new IOException("channel.xml in Git has the ID of another channel");
+    }
     // The engine's serialiser returns this instead of an error. The engine can store it, and it
     // works once the server has what it needs.
     if (channel instanceof InvalidChannel) {
@@ -346,12 +567,25 @@ class PromotionService {
     if (!libraryId.equals(library.getId())) {
       throw new IOException("library.xml in Git has the ID of another library");
     }
-    Set<String> missing = CodeTemplateContent.listedIds(library);
-    // Older versions left the files of moved and deleted templates behind, so ignore the rest.
-    List<CodeTemplate> templates = CodeTemplateContent.readTemplates(libraryDir(libraryId));
-    templates.removeIf(template -> !missing.contains(template.getId()));
+    // Older versions left the files of moved and deleted templates behind, so read no others.
+    List<CodeTemplate> templates = new ArrayList<>();
+    Set<String> missing = new TreeSet<>();
+    for (String templateId : new TreeSet<>(CodeTemplateContent.listedIds(library))) {
+      Path file =
+          libraryDir(libraryId).resolve(ArtifactSerializer.requireSafeId(templateId) + ".xml");
+      if (!Files.isRegularFile(file)) {
+        missing.add(templateId);
+        continue;
+      }
+      CodeTemplate template =
+          ObjectXMLSerializer.getInstance()
+              .deserialize(Files.readString(file, StandardCharsets.UTF_8), CodeTemplate.class);
+      if (!templateId.equals(template.getId())) {
+        throw new IOException(templateId + ".xml in Git has the ID of another code template");
+      }
+      templates.add(template);
+    }
     library.setCodeTemplates(templates);
-    missing.removeAll(CodeTemplateContent.listedIds(library));
     if (!missing.isEmpty()) {
       throw new IOException("Git has no file for its code template " + String.join(", ", missing));
     }
@@ -381,35 +615,37 @@ class PromotionService {
   // Apply changes
   // ---------------------------------------------------------------------------
 
-  private Set<String> applyChanges(
+  private ChannelOutcome applyChanges(
       ChangedArtifacts changed,
       PromotionRequest request,
+      ImportState state,
       String targetCommit,
       PromotionResult result)
       throws Exception {
 
-    Set<String> deployChannelIds = new HashSet<>();
+    ChannelOutcome channels = new ChannelOutcome(changed);
 
     SyncGuard.runSuppressed(
         () -> {
-          importChannels(changed.channelIds, request, targetCommit, result, deployChannelIds);
-          importCodeTemplateLibraries(changed.libraryIds, request, targetCommit, result);
+          importChannels(changed.channelIds, request, state, targetCommit, result, channels);
+          importCodeTemplateLibraries(changed.libraryIds, request, targetCommit, result, channels);
           importChannelGroups(changed.channelGroupIds, request, targetCommit, result);
           importGlobalScripts(changed.globalScriptsChanged, targetCommit, result);
           mergeConfigMap(targetCommit, result);
           return null;
         });
 
-    result.setChannelsImported(deployChannelIds.size());
-    return deployChannelIds;
+    result.setChannelsImported(channels.deployable().size() - changed.savedChannelIds.size());
+    return channels;
   }
 
   private void importChannels(
       Set<String> channelIds,
       PromotionRequest request,
+      ImportState state,
       String commit,
       PromotionResult result,
-      Set<String> deployChannelIds) {
+      ChannelOutcome outcome) {
 
     ChannelController channelController = ControllerFactory.getFactory().createChannelController();
     ConfigurationController configController = ConfigurationController.getInstance();
@@ -438,7 +674,7 @@ class PromotionService {
             SyncRecord.failure(ArtifactType.CHANNEL, Action.REMOVE, channelId, channelId, reason));
         result.addError("Channel " + channelId + ": " + reason);
       } else {
-        removeChannel(channelController, channelId, commit, result);
+        removeChannel(channelController, channelId, request, state, commit, result, outcome);
       }
     }
 
@@ -446,19 +682,31 @@ class PromotionService {
       String channelId = entry.getKey();
       Channel channel = entry.getValue();
       try {
-        preserveTargetMetadata(channel, configController);
-        boolean updated =
-            channelController.updateChannel(
-                channel, ServerEventContext.SYSTEM_USER_EVENT_CONTEXT, request.isOverwrite(), null);
+        boolean updated;
+        // The engine's controller saves under this lock, so nobody can save an edit in between.
+        synchronized (channelController) {
+          if (!request.isOverwrite()
+              && mayHoldEdits(channelController.getChannelById(channelId), channel, state)) {
+            refuse(Action.PROMOTE, channel, result);
+            continue;
+          }
+          preserveTargetMetadata(channel, configController);
+          // The engine's own check compares the last edit with the time a user opened the channel,
+          // which an import does not have.
+          updated =
+              channelController.updateChannel(
+                  channel, ServerEventContext.SYSTEM_USER_EVENT_CONTEXT, true, null);
+        }
         if (updated) {
           result.addRecord(
               SyncRecord.success(
                   ArtifactType.CHANNEL, Action.PROMOTE, channelId, channel.getName(), commit));
-          if (!(channel instanceof InvalidChannel)) {
-            deployChannelIds.add(channelId);
+          outcome.saved.add(channelId);
+          if (channel instanceof InvalidChannel) {
+            outcome.notDeployable.add(channelId);
           }
         } else {
-          String reason = "Skipped: channel is locally modified on the target and overwrite=false";
+          String reason = "the server did not accept it";
           result.addRecord(
               SyncRecord.failure(
                   ArtifactType.CHANNEL, Action.PROMOTE, channelId, channel.getName(), reason));
@@ -472,6 +720,86 @@ class PromotionService {
         result.addError("Channel " + channelId + ": " + e.getMessage());
       }
     }
+  }
+
+  /**
+   * Returns true unless the target's channel is certainly free of local edits. That is so if there
+   * is no channel, or if its content is the same as in the new version or in the commit that this
+   * server last imported it from. Revision numbers and dates prove nothing: each server counts its
+   * own revisions, and the engine can change a channel without changing its date.
+   *
+   * @param existing the target's channel, or null if it has none
+   * @param incoming the version to import, or null if Git no longer has the channel
+   */
+  private boolean mayHoldEdits(Channel existing, Channel incoming, ImportState state)
+      throws Exception {
+    if (existing == null) {
+      return false;
+    }
+    Element held = comparable(existing);
+    if (incoming != null && held.isEqualNode(comparable(incoming))) {
+      return false;
+    }
+    String commit = state.commitOf(existing.getId());
+    if (commit != null) {
+      try {
+        String xml = repoManager.readFile(commit, "channels/" + existing.getId() + "/channel.xml");
+        return xml == null
+            || !held.isEqualNode(
+                comparable(ObjectXMLSerializer.getInstance().deserialize(xml, Channel.class)));
+      } catch (IOException e) {
+        logger.warn("Could not read commit {} to look for local edits: {}", commit, e.getMessage());
+      }
+    }
+    return true;
+  }
+
+  /**
+   * Returns the channel's XML without what differs between servers: the revision, the counter for
+   * new connector IDs, which the engine only ever raises, and the metadata, which imports keep.
+   */
+  private static Element comparable(Channel channel) throws Exception {
+    DonkeyElement root = new DonkeyElement(ObjectXMLSerializer.getInstance().serialize(channel));
+    for (String name : List.of("revision", "nextMetaDataId", "exportData")) {
+      root.removeChildren(name);
+    }
+    root.normalize();
+    dropLayout(root.getElement());
+    return root.getElement();
+  }
+
+  /**
+   * Drops the blank text between elements. The engine adds more of it each time it saves a channel
+   * that is not valid here. Blank text that is the whole value of an element stays.
+   */
+  private static void dropLayout(Element element) {
+    List<Element> children = new ArrayList<>();
+    List<Node> blanks = new ArrayList<>();
+    for (Node node = element.getFirstChild(); node != null; node = node.getNextSibling()) {
+      if (node instanceof Element child) {
+        children.add(child);
+      } else if (node.getNodeType() == Node.TEXT_NODE && node.getTextContent().isBlank()) {
+        blanks.add(node);
+      }
+    }
+    if (!children.isEmpty()) {
+      blanks.forEach(element::removeChild);
+      children.forEach(PromotionService::dropLayout);
+    }
+  }
+
+  private static void refuse(Action action, Channel channel, PromotionResult result) {
+    String reason =
+        (action == Action.REMOVE ? "Not removed" : "Not imported")
+            + ", because overwrite is false and this server's copy may have local edits. It matches"
+            + " no version that this server has a record of importing. To replace or remove it"
+            + " anyway, send overwrite as true";
+    result.addRecord(
+        SyncRecord.failure(
+            ArtifactType.CHANNEL, action, channel.getId(), channel.getName(), reason));
+    result.addKeptChannel(
+        channel.getId(),
+        "Channel " + channel.getId() + " ('" + channel.getName() + "'): " + reason);
   }
 
   /**
@@ -497,10 +825,31 @@ class PromotionService {
   private void removeChannel(
       ChannelController channelController,
       String channelId,
+      PromotionRequest request,
+      ImportState state,
       String commit,
-      PromotionResult result) {
+      PromotionResult result,
+      ChannelOutcome outcome) {
+    // As for updates, nobody can save an edit between the check and the removal.
+    synchronized (channelController) {
+      removeChannelUnderLock(channelController, channelId, request, state, commit, result, outcome);
+    }
+  }
+
+  private void removeChannelUnderLock(
+      ChannelController channelController,
+      String channelId,
+      PromotionRequest request,
+      ImportState state,
+      String commit,
+      PromotionResult result,
+      ChannelOutcome outcome) {
     try {
       Channel existing = channelController.getChannelById(channelId);
+      if (!request.isOverwrite() && mayHoldEdits(existing, null, state)) {
+        refuse(Action.REMOVE, existing, result);
+        return;
+      }
       if (existing != null
           && ControllerFactory.getFactory().createEngineController().isDeployed(channelId)) {
         // The engine only logs a warning and keeps the channel.
@@ -517,6 +866,7 @@ class PromotionService {
             SyncRecord.success(
                 ArtifactType.CHANNEL, Action.REMOVE, channelId, existing.getName(), commit));
       }
+      outcome.notDeployable.add(channelId);
     } catch (Exception e) {
       logger.error("Failed to remove channel {} during promotion", channelId, e);
       result.addRecord(
@@ -527,7 +877,11 @@ class PromotionService {
   }
 
   private void importCodeTemplateLibraries(
-      Set<String> libraryIds, PromotionRequest request, String commit, PromotionResult result) {
+      Set<String> libraryIds,
+      PromotionRequest request,
+      String commit,
+      PromotionResult result,
+      ChannelOutcome channels) {
     if (libraryIds.isEmpty()) {
       return;
     }
@@ -596,7 +950,11 @@ class PromotionService {
           computeRemovedTemplateIds(existing, removedLibraryIds, gitTemplateIdsByLibrary);
       List<CodeTemplateLibrary> completeLibraries =
           mergeLibraries(existing, new ArrayList<>(updatedLibraries.values()), removedLibraryIds);
-      takeMovedTemplates(completeLibraries, gitTemplateIdsByLibrary);
+      Set<String> affected =
+          LibraryChanges.deployedChannels(
+              LibraryChanges.changed(
+                  existing, updatedLibraries, removedLibraryIds, gitTemplateIdsByLibrary));
+      LibraryChanges.takeMovedTemplates(completeLibraries, gitTemplateIdsByLibrary);
 
       CodeTemplateLibrarySaveResult saved =
           ctController.updateLibrariesAndTemplates(
@@ -608,29 +966,12 @@ class PromotionService {
               request.isOverwrite());
       recordLibraryResults(
           updatedLibraries, removedLibraryIds, gitTemplateIdsByLibrary, saved, commit, result);
+      if (!saved.isOverrideNeeded() && saved.isLibrariesSuccess()) {
+        channels.usingChangedTemplates.addAll(affected);
+      }
     } catch (Exception e) {
       logger.error("Failed to import code template libraries during promotion", e);
       result.addError("Code templates: " + e.getMessage());
-    }
-  }
-
-  /**
-   * Takes each template that a changed library holds in Git out of the unchanged libraries on the
-   * target. The engine refuses a template that is in two libraries, which happens if Git has only
-   * one side of a move.
-   */
-  private static void takeMovedTemplates(
-      List<CodeTemplateLibrary> libraries, Map<String, Set<String>> gitTemplateIdsByLibrary) {
-    Set<String> inGit = new HashSet<>();
-    gitTemplateIdsByLibrary.values().forEach(inGit::addAll);
-    for (CodeTemplateLibrary library : libraries) {
-      if (!gitTemplateIdsByLibrary.containsKey(library.getId())) {
-        library.setCodeTemplates(
-            new ArrayList<>(
-                library.getCodeTemplates().stream()
-                    .filter(t -> !inGit.contains(t.getId()))
-                    .toList()));
-      }
     }
   }
 
@@ -909,17 +1250,127 @@ class PromotionService {
   // Deploy
   // ---------------------------------------------------------------------------
 
-  private void deployChannels(Set<String> deployChannelIds, PromotionResult result) {
+  private void deployChannels(
+      Set<String> deployChannelIds,
+      ChannelOutcome channels,
+      ImportState.Store store,
+      PromotionResult result) {
+    // The engine passes the failure of a channel to the handler only, and does not throw.
+    Map<String, String> failures = new ConcurrentHashMap<>();
+    ChannelTaskHandler handler =
+        new ChannelTaskHandler() {
+          @Override
+          public void taskErrored(String channelId, Integer metaDataId, Exception e) {
+            logger.error("Failed to deploy channel {} after promotion", channelId, e);
+            failures.put(channelId, String.valueOf(e.getMessage()));
+          }
+
+          @Override
+          public void taskCancelled(String channelId, Integer metaDataId, CancellationException e) {
+            failures.put(channelId, "cancelled");
+          }
+        };
     try {
       EngineController engineController = ControllerFactory.getFactory().createEngineController();
+      Set<String> ranBefore = new TreeSet<>(deployChannelIds);
+      ranBefore.removeIf(id -> !engineController.isDeployed(id));
       engineController.deployChannels(
-          deployChannelIds, ServerEventContext.SYSTEM_USER_EVENT_CONTEXT, null, null);
-      result.setChannelsDeployed(deployChannelIds.size());
-      logger.info("Deployed {} channels after promotion", deployChannelIds.size());
+          deployChannelIds, ServerEventContext.SYSTEM_USER_EVENT_CONTEXT, handler, null);
+      // Under this lock, no other import saves a newer version between the check and its record.
+      Set<String> finished =
+          repoManager.withRepoLock(
+              () -> {
+                Set<String> ids = withoutNeedForDeployment(deployChannelIds, result);
+                ids.removeAll(failures.keySet());
+                ImportWarnings.update(store, state -> state.deployed(ids), result);
+                return ids;
+              });
+      // The engine only logs that it left out the channels that depend on a failed one.
+      for (String id : deployChannelIds) {
+        if (!finished.contains(id)) {
+          failures.putIfAbsent(
+              id,
+              "the server does not run the version that the import saved. A channel that it depends"
+                  + " on may have failed. Check the server log");
+        }
+      }
+      finished.removeIf(id -> !engineController.isDeployed(id));
+      ranBefore.removeAll(failures.keySet());
+      ranBefore.removeAll(finished);
+      // Someone may delete a channel while the engine deploys it.
+      ChannelController channelController =
+          ControllerFactory.getFactory().createChannelController();
+      ranBefore.removeIf(id -> channelController.getChannelById(id) == null);
+      ImportWarnings.addUndeployed(ranBefore, result);
+      for (String id : finished) {
+        if (channels.savedEarlier.contains(id)) {
+          Channel saved = channelController.getChannelById(id);
+          String name = saved == null ? id : saved.getName();
+          result.addRecord(
+              SyncRecord.success(
+                  ArtifactType.CHANNEL, Action.DEPLOY, id, name, result.getCommitHash()));
+        }
+      }
+      result.setChannelsDeployed(finished.size());
+      logger.info("Deployed {} channels after promotion", finished.size());
+      new TreeMap<>(failures)
+          .forEach((id, reason) -> result.addError("Deploy failed: channel " + id + ": " + reason));
     } catch (Exception e) {
       logger.error("Failed to deploy channels after promotion", e);
       result.addError("Deploy failed: " + e.getMessage());
     }
+  }
+
+  /**
+   * Asks the engine which of the channels need no deployment, now or later. Such a channel runs the
+   * saved version, or no longer exists, or is one that the engine never deploys. The result gets a
+   * warning for the last kind.
+   */
+  private static Set<String> withoutNeedForDeployment(
+      Set<String> channelIds, PromotionResult result) {
+    ChannelController channelController = ControllerFactory.getFactory().createChannelController();
+    EngineController engineController = ControllerFactory.getFactory().createEngineController();
+    Set<String> ids = new TreeSet<>();
+    for (String channelId : new TreeSet<>(channelIds)) {
+      Channel saved = channelController.getChannelById(channelId);
+      var deployed = engineController.getDeployedChannel(channelId);
+      if (saved == null || deployed != null && runs(saved, deployed)) {
+        ids.add(channelId);
+      } else if (deployed == null && neverDeploys(saved)) {
+        ids.add(channelId);
+        String warning =
+            "Channel "
+                + channelId
+                + " ('"
+                + saved.getName()
+                + "') is disabled or not valid on this server, so the import did not deploy it."
+                + " Deploy it yourself when it is ready, because later imports do not try again.";
+        if (!result.getWarnings().contains(warning)) {
+          result.addWarning(warning);
+        }
+      }
+    }
+    return ids;
+  }
+
+  /**
+   * Returns true if the engine deployed the saved revision and started it as its settings ask. A
+   * failed start leaves a channel stopped, which looks the same as a channel that a user stopped.
+   * Both count as not running.
+   */
+  private static boolean runs(
+      Channel saved, com.mirth.connect.donkey.server.channel.Channel deployed) {
+    DeployedState state = deployed.getCurrentState();
+    return deployed.getRevision() == saved.getRevision()
+        && (deployed.getInitialState() == DeployedState.STOPPED
+            || state == DeployedState.STARTED
+            || state == DeployedState.PAUSED);
+  }
+
+  private static boolean neverDeploys(Channel channel) {
+    ChannelMetadata metadata =
+        ConfigurationController.getInstance().getChannelMetadata().get(channel.getId());
+    return channel instanceof InvalidChannel || metadata != null && !metadata.isEnabled();
   }
 
   // ---------------------------------------------------------------------------
@@ -949,14 +1400,57 @@ class PromotionService {
   }
 
   // ---------------------------------------------------------------------------
-  // Inner record for change detection results
+  // Inner classes for change detection and import results
   // ---------------------------------------------------------------------------
+
+  private static class ChannelOutcome {
+    /** Channels that an earlier import saved from the version that Git still has. */
+    final Set<String> savedEarlier;
+
+    /** The channels above, and those that this import saved. */
+    final Set<String> saved;
+
+    /** Every channel that this import did not leave out. */
+    final Set<String> covered;
+
+    final Set<String> notDeployable = new HashSet<>();
+
+    /** Deployed channels that the changed code template libraries apply to. */
+    final Set<String> usingChangedTemplates = new HashSet<>();
+
+    ChannelOutcome(ChangedArtifacts changed) {
+      savedEarlier = Set.copyOf(changed.savedChannelIds);
+      saved = new HashSet<>(savedEarlier);
+      covered = new HashSet<>(savedEarlier);
+      covered.addAll(changed.channelIds);
+    }
+
+    Set<String> deployable() {
+      Set<String> ids = new HashSet<>(saved);
+      ids.removeAll(notDeployable);
+      return ids;
+    }
+  }
 
   static class ChangedArtifacts {
     final Set<String> channelIds;
+
+    /** Channels that an earlier import saved and that need no new import, only deployment. */
+    final Set<String> savedChannelIds = new HashSet<>();
+
+    /** What Git changed but the request does not cover. */
+    final Map<ImportState.Kind, Set<String>> leftOut =
+        Map.of(
+            ImportState.Kind.CHANNEL, new TreeSet<>(),
+            ImportState.Kind.LIBRARY, new TreeSet<>(),
+            ImportState.Kind.GROUP, new TreeSet<>());
+
+    /** Paths in Git that the import skips because they hold no valid ID. */
+    final Set<String> unsafeIds = new TreeSet<>();
+
     final Set<String> libraryIds;
     final Set<String> channelGroupIds;
-    final boolean globalScriptsChanged;
+    boolean globalScriptsChanged;
 
     ChangedArtifacts(
         Set<String> channelIds,
@@ -967,6 +1461,30 @@ class PromotionService {
       this.libraryIds = libraryIds;
       this.channelGroupIds = channelGroupIds;
       this.globalScriptsChanged = globalScriptsChanged;
+    }
+
+    /** Adds what changed since the last import, or is unfinished, and is not covered here. */
+    void addLeftOut(ChangedArtifacts sinceLastImport, ImportState state) {
+      leftOut.forEach(
+          (kind, ids) -> {
+            ids.addAll(sinceLastImport.byKind().get(kind));
+            ids.addAll(state.toRetry(kind));
+            ids.removeAll(byKind().get(kind));
+          });
+    }
+
+    Map<ImportState.Kind, Set<String>> byKind() {
+      Set<String> channels = new HashSet<>(channelIds);
+      channels.addAll(savedChannelIds);
+      return Map.of(
+          ImportState.Kind.CHANNEL,
+          channels,
+          ImportState.Kind.LIBRARY,
+          libraryIds,
+          ImportState.Kind.GROUP,
+          channelGroupIds,
+          ImportState.Kind.SCRIPTS,
+          globalScriptsChanged ? Set.of("global") : Set.of());
     }
 
     boolean isEmpty() {

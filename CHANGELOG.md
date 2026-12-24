@@ -12,11 +12,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- The settings panel and the `/status` endpoint now report commits in the local
+  clone that never reached the remote, with the name and commit count of each
+  branch. Turning push on also shows the warning and writes it to the server log.
+
 ### Security
 - The promotion endpoints now refuse requests if the server cannot decrypt the
   configured API key.
 
 ### Changed
+- An import with `overwrite` set to false now keeps a channel that may have local
+  edits, and reports an error so that a later import tries again. Before, it
+  replaced or removed the channel. The default is still true.
+- The response of an import now lists those channels in `keptChannelIds`. They do
+  not stop the import of the other channels, or their deployment. A warning names
+  any deployed channel that depends on a kept one.
+- Saving the settings, in the panel or through the API, no longer changes
+  `lastPromotedCommit` or the list of what imports left unfinished. If the
+  repository changes to one with another history, the next import covers
+  everything in it, removes nothing and gives a warning.
+- An import with `channelIds` now remembers the changed channels that it left out,
+  and names them in a warning. Before, later imports skipped those changes.
+- An import with `fresh`, such as **Restore from Main**, now names what Git deleted
+  since the last import, and the next import without `fresh` removes it. Before,
+  later imports skipped those deletions.
+- An import that changes a code template library now names the deployed channels
+  that still run the old code. It does not deploy them again.
+- An import now warns if it keeps a channel that differs from Git, if it skips a
+  file whose name is not a valid ID, and if a disabled channel no longer runs
+  because of it. It also warns if the server did not store the import's record.
+- An import in which anything fails now deploys no channel, and a warning says so.
+  Before, it deployed the channels that had imported. To deploy them, fix the
+  errors and run the same import again.
+- An import with `deploy` set to true now asks the engine whether each channel
+  runs the version that it saved, and reports an error for any that does not. That
+  includes a channel that did not start, and one that the engine left out because
+  a channel it depends on failed. Before, it reported success.
+- A later import with `deploy` set to true deploys those channels again. It does
+  not import them again unless Git has changed them, so it keeps a fix that
+  someone made on the target.
+- An import no longer counts a disabled channel as deployed, and adds a warning
+  that names it.
 - A snapshot stops with an error that names each artefact it could not export,
   and commits nothing. Before, it left the artefact out, so the next import
   deleted it from the target.
@@ -55,6 +92,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and stops if the engine returns an older version than the one saved. This can
   happen with a read-only database replica that lags behind.
 - An import no longer deletes a template that moved to another library.
+- An import now refuses a channel or code template file that holds the ID of
+  another one. Before, it could replace that other channel or template.
 - A snapshot now keeps the whole of a channel whose extension the server lacks.
   Before, it wrote the channel without its scripts and connector settings, and
   the next import could overwrite a good copy.
@@ -68,6 +107,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - If the plugin cannot read a library or channel group in Git, it imports and
   removes none of that type. If it cannot read a channel, it removes no channels.
   A folder with a file missing no longer counts as deleted.
+- The plugin now remembers each artefact that an import did not finish, including
+  a channel that it saved but did not deploy. Later imports try it again, even if
+  an import of other channels succeeds in between or Git goes back to an older
+  version. A warning names any channel still waiting.
 - An import no longer drops a template from its library if the target cannot read
   that template.
 - The import preview in the console now shows errors and warnings.

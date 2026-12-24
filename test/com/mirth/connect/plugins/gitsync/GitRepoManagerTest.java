@@ -722,6 +722,70 @@ class GitRepoManagerTest {
             mgr.close();
         }
 
+        private String unpushed() throws Exception {
+            return mgr.getUnpushedBranches().toString();
+        }
+
+        @Test
+        void namesEveryBranchWithCommitsTheRemoteNeverHeld() throws Exception {
+            assertEquals("[]", unpushed());
+            commitFile("pushed.txt");
+            assertEquals("[]", unpushed());
+
+            mgr.setPushEnabled(false);
+            commitFile("a.txt");
+            commitFile("b.txt");
+            mgr.commitToBranch("work/other", writes("c.txt", "c"), List.of("c.txt"), null, "c");
+            FileUtils.deleteRecursively(bareRepo);
+
+            assertEquals("[" + BRANCH + " (2 commits), work/other (1 commit)]", unpushed());
+        }
+
+        @Test
+        void doesNotCountABranchThatWasMergedAndDeletedOnTheRemote() throws Exception {
+            commitFile("a.txt");
+            try (Git bare = Git.open(bareRepo.toFile())) {
+                bare.branchDelete().setBranchNames(BRANCH).setForce(true).call();
+            }
+            mgr.fetch();
+            assertEquals("[]", unpushed());
+
+            // A new remote has none of it.
+            try (Git git = Git.open(workingRepo.toFile())) {
+                git.getRepository().getConfig()
+                        .setString("remote", "origin", "url", "https://example.com/other.git");
+                git.getRepository().getConfig().save();
+            }
+            mgr.close();
+            mgr.init(null);
+            assertEquals("[" + BRANCH + " (1 commit)]", unpushed());
+        }
+
+        @Test
+        void reportsADamagedBranchInsteadOfHidingIt() throws Exception {
+            mgr.setPushEnabled(false);
+            commitFile("a.txt");
+            Files.writeString(workingRepo.resolve(".git/refs/heads/damaged"),
+                    "1".repeat(40) + "\n");
+
+            assertEquals("[damaged (could not count its commits), " + BRANCH + " (1 commit)]",
+                    unpushed());
+        }
+
+        @Test
+        void reportsNothingWithoutARemote(@TempDir Path local) throws Exception {
+            GitRepoManager alone = new GitRepoManager(local);
+            alone.setBranch("main");
+            assertEquals(List.of(), alone.getUnpushedBranches());
+            alone.init(null);
+            try (Git git = Git.open(local.toFile())) {
+                git.commit().setAllowEmpty(true).setMessage("seed").setSign(false).call();
+            }
+            alone.commitToBranch("work/x", writes("a.txt", "a"), List.of("a.txt"), null, "a");
+            assertEquals(List.of(), alone.getUnpushedBranches());
+            alone.close();
+        }
+
         private String commitFile(String name) throws Exception {
             return commit(name, name);
         }

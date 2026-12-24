@@ -7,7 +7,11 @@ package com.mirth.connect.plugins.gitsync;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.mirth.connect.plugins.gitsync.model.GitSyncStatus;
 import com.mirth.connect.plugins.gitsync.model.PromotionResult;
+import com.mirth.connect.plugins.gitsync.model.UnpushedBranch;
+
+import java.util.List;
 
 import javax.swing.JLabel;
 import javax.swing.JPanel;
@@ -28,6 +32,19 @@ class GitSyncSettingsPanelTest {
             panel.getComponent(i).setVisible(false);
         }
         assertTrue(panel.getPreferredSize().height < all / 2);
+    }
+
+    @Test
+    void turningPushOnWarnsAboutUnpushedCommits() {
+        GitSyncStatus status = new GitSyncStatus();
+        assertEquals("", GitSyncSettingsPanel.pushWarning(false, true, status));
+
+        status.setUnpushedBranches(List.of(new UnpushedBranch("work/x", 3)));
+        assertTrue(GitSyncSettingsPanel.pushWarning(false, true, status)
+                .contains("work/x (3 commits)"));
+        assertEquals("", GitSyncSettingsPanel.pushWarning(true, true, status));
+        assertEquals("", GitSyncSettingsPanel.pushWarning(false, false, status));
+        assertTrue(GitSyncSettingsPanel.pushWarning(false, true, null).contains("could not check"));
     }
 
     @Test

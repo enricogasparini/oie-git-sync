@@ -39,10 +39,20 @@ import com.mirth.connect.server.controllers.ControllerFactory;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
+import java.util.function.Consumer;
 
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Configurator;
+import org.apache.logging.log4j.core.config.Property;
 import org.eclipse.jgit.api.Git;
+import org.eclipse.jgit.transport.URIish;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -193,6 +203,60 @@ class GitSyncPluginTest {
     @Nested
     @DisplayName("init() + start() + getStatus()")
     class Lifecycle {
+
+        @Test
+        void turningPushOnWarnsAboutCommitsThatNeverReachedTheRemote(
+                @TempDir Path bare, @TempDir Path clone) throws Exception {
+            try (Git git = Git.init().setDirectory(clone.toFile()).setInitialBranch("main").call()) {
+                git.commit().setAllowEmpty(true).setMessage("seed").setSign(false).call();
+                Git.init().setBare(true).setDirectory(bare.toFile()).setInitialBranch("main")
+                        .call().close();
+                git.remoteAdd().setName("origin").setUri(new URIish(bare.toUri().toString()))
+                        .call();
+                git.push().add("main").call();
+                git.checkout().setCreateBranch(true).setName("work/old").call();
+                git.commit().setAllowEmpty(true).setMessage("one").setSign(false).call();
+                git.commit().setAllowEmpty(true).setMessage("two").setSign(false).call();
+            }
+            // The remote cannot be reached from here on.
+            FileUtils.deleteRecursively(bare);
+            Properties props = baseProperties();
+            props.setProperty(GitSyncProperties.REPO_PATH, clone.toString());
+            props.setProperty(GitSyncProperties.PUSH_ENABLED, "false");
+            plugin.init(props);
+            plugin.start();
+            assertEquals("work/old (2 commits)",
+                    plugin.getStatus().getUnpushedBranches().get(0).toString());
+
+            LoggerContext context = (LoggerContext) LogManager.getContext(false);
+            List<String> logged = new ArrayList<>();
+            AbstractAppender appender = new AbstractAppender(
+                    "unpushed", null, null, true, Property.EMPTY_ARRAY) {
+                @Override
+                public void append(LogEvent event) {
+                    logged.add(event.getMessage().getFormattedMessage());
+                }
+            };
+            appender.start();
+            context.getRootLogger().addAppender(appender);
+            Configurator.setLevel(GitSyncPlugin.class.getName(), Level.WARN);
+            try {
+                props = (Properties) props.clone();
+                props.setProperty(GitSyncProperties.PUSH_ENABLED, "true");
+                plugin.update(props);
+                assertEquals(1, logged.stream().filter(m -> m.contains("work/old (2 c")).count(),
+                        String.valueOf(logged));
+                plugin.update(props);
+                assertEquals(1, logged.stream().filter(m -> m.contains("work/old (2 c")).count());
+            } finally {
+                Configurator.setLevel(GitSyncPlugin.class.getName(), Level.ERROR);
+                context.getRootLogger().removeAppender(appender);
+            }
+
+            props.setProperty(GitSyncProperties.ENABLED, "false");
+            plugin.update(props);
+            assertEquals("", plugin.getStatus().unpushedWarning());
+        }
 
         @Test
         void freshInitLocalOnlyRepoExposesEnabledInStatus() {
@@ -555,7 +619,21 @@ class GitSyncPluginTest {
                     PromotionRequest request = new PromotionRequest();
                     request.setDeploy(false);
                     var result = new PromotionService(receiver, new ArtifactSerializer(target))
-                            .promote(request, first);
+                            .promote(request, new ImportState.Store() {
+                                @Override
+                                public ImportState load() {
+                                    Properties state = new Properties();
+                                    state.setProperty(
+                                            GitSyncProperties.LAST_PROMOTED_COMMIT, first);
+                                    return ImportState.from(state);
+                                }
+
+                                @Override
+                                public boolean update(Consumer<ImportState> change) {
+                                    change.accept(load());
+                                    return true;
+                                }
+                            });
                     assertTrue(result.isSuccess(), String.valueOf(result.getErrors()));
                 } finally {
                     receiver.close();

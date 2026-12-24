@@ -13,6 +13,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
@@ -35,6 +36,7 @@ import com.mirth.connect.plugins.gitsync.model.PromotionRequest;
 import com.mirth.connect.plugins.gitsync.model.PromotionResult;
 import com.mirth.connect.server.controllers.CodeTemplateController;
 import com.mirth.connect.server.controllers.ControllerFactory;
+import com.mirth.connect.server.controllers.ExtensionController;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -97,6 +99,14 @@ class CodeTemplateContentTest {
                 .thenReturn(alice);
         controller = mock(CodeTemplateController.class);
         when(ControllerFactory.getFactory().createCodeTemplateController()).thenReturn(controller);
+        ExtensionController extensions = mock(ExtensionController.class);
+        when(ControllerFactory.getFactory().createExtensionController()).thenReturn(extensions);
+        Properties settings = new Properties();
+        doAnswer(call -> {
+            settings.putAll(call.<Properties>getArgument(1));
+            return null;
+        }).when(extensions).setPluginProperties(any(), any(), anyBoolean());
+        when(extensions.getPluginProperties(any(), any())).thenReturn(settings);
         engineWorks();
 
         Path work = Files.createTempDirectory("seed-");

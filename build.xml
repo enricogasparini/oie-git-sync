@@ -63,6 +63,8 @@
     <path id="lib.classpath">
         <fileset dir="${lib.dir}">
             <include name="*.jar" />
+            <!-- Checkstyle bundles its own XML classes, which a server does not have. -->
+            <exclude name="checkstyle-*.jar" />
         </fileset>
     </path>
 
