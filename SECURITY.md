@@ -61,6 +61,7 @@ With `pushEnabled=false`, audit commits exist only in the local clone. Later com
 | No sign-in with an unreadable credential | If the server cannot decrypt the stored credential, the plugin does not contact the remote, and each Git operation gives an error |
 | No secrets in the remote URL | The panel refuses a URL of the form `https://user:token@host/repo.git`. If one arrives another way, the plugin moves the token to the encrypted credential and stores the URL without it |
 | No symbolic links | The clone holds a link in the repository as a small text file, so a link cannot lead the plugin to a file outside the clone |
+| Imports only from the base branch | A promotion can name a commit, but only by its full hash and only if the base branch contains it. The console imports the commit that the user previewed |
 | No circular sync | A guard marks the thread that runs an import, so the resulting saves do not commit the same change back to Git |
 | No configuration map values | The plugin writes only keys and comments to `config-map-template.json`. Values (credentials, environment secrets) never reach Git |
 | Optional API key on promotion | Set the `apiKey` property (encrypted at rest) to require a second check. Callers of `/promote` and `/promote/preview` must then send a matching `X-GitSync-API-Key` header as well as passing the OIE permission check, or get a 403. Changing the key gives nobody the Promote permission. The plugin also refuses with a 403 if it cannot decrypt the stored key, until you set the key again. No key means no check |
@@ -84,4 +85,5 @@ Contributors testing against a self-built OIE can use the automated development 
 ## Known limitations
 
 - The `SSH_KEY` type uses the default SSH key files of the OIE service account. The plugin has no key storage of its own, and does not add support for an SSH agent.
+- **The SSH library does not support Ed25519 keys, and signs with RSA keys in an old way (SHA-1) that many Git hosts refuse.** Use `HTTPS_TOKEN` with those hosts, or try an ECDSA key. We have not tested the plugin against a live SSH host.
 - SSH transport (JGit with JSch) verifies host keys against `~/.ssh/known_hosts` for the OIE service account. Add the remote's host key there before first use. Do not disable host key checking.

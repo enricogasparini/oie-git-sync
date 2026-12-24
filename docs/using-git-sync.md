@@ -125,7 +125,7 @@ A snapshot also removes from that branch any channel, library, group or script t
 1. Click **Import from Git**. If the server has an API key, enter it. The plugin fetches the base branch and lists what would change.
 2. Review the preview. `REMOVE` means that Git no longer has the artefact, so the import deletes it from this node. It leaves a deployed channel in place and gives a warning. `DEPLOY` means that an earlier import saved the channel, and that it only waits for deployment. Any errors and warnings appear below the list.
 3. Tick **Deploy channels after import** if you want the plugin to deploy them. If any part of the import fails, it deploys none of them. Fix the errors and import again with the box ticked, which deploys them all.
-4. Click **Apply**. The import overwrites any local edits to the listed items, except those marked `DEPLOY`. It skips any code template that has no code in Git.
+4. Click **Apply**. The import uses the commit that you previewed, even if someone has merged another since. It overwrites any local edits to the listed items, except those marked `DEPLOY`. It skips any code template that has no code in Git.
 5. Set a value for any new configuration map keys, which arrive empty.
 
 ## Exclude channels from Git
@@ -157,6 +157,8 @@ The node role must be `BOTH` or `CONTRIBUTOR`, because a `RECEIVER` node records
 | Situation | Task | What it does |
 |---|---|---|
 | You wiped or rebuilt the OIE database | **Restore from Main** | Imports everything on the base branch, ignoring the last promoted commit, and overwrites artefacts with the same IDs |
-| The local clone is stale or corrupt | **Reset Local Repo** | Deletes the local clone and clones it again. **It discards the pending changes of every user**, and any commit that never reached the remote |
+| The local clone is stale or corrupt | **Reset Local Repo** | Clones again, then replaces the local clone. If the clone fails, nothing changes. **It discards the pending changes of every user**, and any commit that never reached the remote |
 
-**Reset Local Repo** also deletes `.gitsync-ignore`, unless the base branch contains it.
+**Restore from Main cannot bring back some channel settings, because Git does not have them.** On an empty database, every channel arrives enabled and never prunes its messages. Tags are missing, and so are dependencies between channels. Leave **Deploy channels after import** clear, set these again, then deploy. A backup of the OIE database keeps them all.
+
+**Reset Local Repo** also deletes `.gitsync-ignore`, unless the base branch contains it. It needs a remote URL, and refuses a folder that is not a clone of that remote.

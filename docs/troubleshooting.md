@@ -13,6 +13,11 @@ Find the message or state you see in the first column. The messages come from Gi
 |---|---|
 | State is `Enabled (repo not initialised)` | The clone failed, or the existing one did not open, when the plugin started. Check the server log, remote URL and credentials, then save the settings again |
 | `Base branch '...' does not exist locally or on remote` | The remote has no such branch. Create it with at least one commit, or correct **Base Branch** |
+| `holds files but no Git repository` | **Local Repo Path** names a folder with other files in it. Set it to a new or empty folder |
+| `is not a clone of the configured remote, so the plugin did not delete it` | **Reset Local Repo** found another repository in the folder. Check **Local Repo Path** and **Remote URL**. If they are correct, move the folder away. Then save the settings |
+| `There is no remote URL, so the local repository is the only copy` | A reset would delete everything. Set a remote URL first |
+| `Read timed out` or `connection timed out` | The Git host did not answer within [`remoteTimeoutSeconds`](reference.md#properties-the-panel-does-not-show). Check the host and the firewall, or raise the value |
+| `The node role must be` | Correct `nodeRole` in the script that saves the settings |
 | `has no remote called` | Someone removed or renamed the remote in the local clone. Save the settings again, which adds it back |
 | `cannot read the stored Git credential` | The server cannot decrypt the credential, usually because someone restored the settings from another server or replaced the keystore. The plugin does not contact the remote until you enter the credential again in **Settings > Git Sync** and save |
 | `encryption is not ready` or `could not encrypt the secret` | The plugin did not store the secret. Wait until OIE has started, or fix the encryption error in the server log, then save again |
@@ -29,6 +34,10 @@ Find the message or state you see in the first column. The messages come from Gi
 | What you see | Cause and fix |
 |---|---|
 | A commit fails after several push attempts | Your changes stay pending. Fix the connection or token, then commit again |
+| `A deletion stays pending` | You deleted something that is still on the branch in the message, and merging that branch would bring it back. Merge or delete the branch, then commit again |
+| `Something else changed the local clone during the commit` | Another program, or a second server, uses the same folder. Give each server a folder of its own, then commit again |
+| `Git already has these changes, so there was nothing to commit` | The branch already has the same content, and the plugin has cleared the pending changes |
+| `Cannot lock` and `index.lock` | A server that stopped during a commit left the lock. Restart OIE, and the plugin removes it |
 | `Remote did not accept` | The remote rejected the push. Look for branch protection rules on the remote, then commit again |
 | `has commits that never reached the remote, and the remote branch has changed since` | Run the `git branch -m` command from the message in the local clone, then commit again. The renamed branch keeps the old commits |
 | `could not be undone` | The push failed and its commit is still on the local branch. The next commit to that branch publishes it, **even if you discard the pending changes** |
@@ -47,6 +56,7 @@ Find the message or state you see in the first column. The messages come from Gi
 |---|---|
 | A promotion returns 403 and the server log says it could not decrypt the API key | [Set the API key](reference.md#set-the-credential-and-the-api-key) again |
 | `Invalid or missing X-GitSync-API-Key header` in the console | The key you entered is wrong, or someone set one since the panel last loaded. Refresh the panel and import again |
+| `is not a full 40-character commit hash` or `is not on the base branch` | `commitHash` must name a merged commit in full. Correct the request, or leave `commitHash` out |
 | An import reports errors | The next import tries the failed artefacts again. Fix the cause and import again |
 | `this server's copy may have local edits` | The request had `overwrite` set to `false`, and the channel matches no version that this server [has a record of importing](reference.md#how-an-import-finds-local-edits). Copy any edit you need into Git, then send `overwrite` as `true`. Until then, imports leave this channel alone and report it each time. The other channels still import and deploy |
 | `Deployment skipped` | Part of the import failed, so the server deployed no channel. Fix the errors, then run the same import again, which also deploys the channels that imported this time |
