@@ -257,13 +257,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
 
   private void storeSecret(String key, String encrypted) {
     synchronized (importState) {
-      Properties one = new Properties();
-      one.setProperty(key, encrypted);
-      SettingsStore.store(one);
-      Properties updated = new Properties();
-      updated.putAll(currentProperties);
-      updated.putAll(one);
-      currentProperties = updated;
+      currentProperties = SettingsStore.save(currentProperties, key, encrypted);
     }
     applyCredential(currentProperties);
     logger.info("Changed the stored value of {}", key);

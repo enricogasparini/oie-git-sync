@@ -1231,29 +1231,10 @@ public class GitRepoManager {
     return hash.length() > SHORT_HASH_LEN ? hash.substring(0, SHORT_HASH_LEN) : hash;
   }
 
-  /**
-   * Strips any userinfo (user:token@) from an HTTP(S) or SSH URL so credentials embedded in the URL
-   * aren't written to logs.
-   */
+  /** Takes the user name and password out of a URL, so that they do not reach the log. */
   static String sanitiseUrl(String url) {
-    if (url == null) {
-      return null;
-    }
-    try {
-      URIish uri = new URIish(url);
-      if (uri.getUser() == null && uri.getPass() == null) {
-        return url;
-      }
-      return uri.setUser(null).setPass(null).toString();
-    } catch (java.net.URISyntaxException e) {
-      // Not a URI shape we understand — best-effort: strip anything before @
-      int at = url.indexOf('@');
-      int scheme = url.indexOf("://");
-      if (at > 0 && scheme >= 0 && at > scheme) {
-        return url.substring(0, scheme + 3) + url.substring(at + 1);
-      }
-      return url;
-    }
+    RemoteUrl parsed = RemoteUrl.parse(url);
+    return parsed.hasUserInfo() ? parsed.withoutUserInfo() : url;
   }
 
   private boolean isGitRepo(File dir) {

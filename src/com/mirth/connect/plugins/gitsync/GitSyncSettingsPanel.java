@@ -1022,7 +1022,7 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
   /** Returns why the credential settings cannot be saved, or an empty string. */
   static String credentialProblem(
       String remoteUrl, CredentialType type, boolean typed, boolean stored, boolean remove) {
-    if (GitSyncProperties.hasSecretInUrl(remoteUrl)) {
+    if (RemoteUrl.parse(remoteUrl).hasSecret()) {
       return "Take the user name, token or password out of the remote URL. Enter them under"
           + " Authentication instead, where the server encrypts the token or password.";
     }

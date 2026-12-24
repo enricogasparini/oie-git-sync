@@ -8,14 +8,12 @@ import static com.mirth.connect.plugins.gitsync.GitSyncServletInterface.PLUGIN_P
 
 import com.mirth.connect.server.controllers.ControllerFactory;
 import com.mirth.connect.server.controllers.ExtensionController;
-import java.net.URISyntaxException;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Properties;
 import java.util.Set;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.eclipse.jgit.transport.URIish;
 
 /** Reads and writes the plugin's settings in the engine's database, and keeps secrets encrypted. */
 final class SettingsStore {
@@ -86,11 +84,48 @@ final class SettingsStore {
     try {
       requireReadable(incoming, before);
       protectSecrets(updated);
-    } catch (IllegalStateException e) {
-      storeAll(before);
+      storeAll(updated);
+      return updated;
+    } catch (RuntimeException e) {
+      Properties earlier = new Properties();
+      incoming.stringPropertyNames().forEach(key -> earlier.setProperty(key, ""));
+      earlier.putAll(before);
+      try {
+        storeAll(earlier);
+      } catch (RuntimeException restore) {
+        e.addSuppressed(restore);
+        throw new IllegalStateException(
+            "The Git Sync settings were not saved, and the database may still hold them, with any"
+                + " credential or API key in clear. Save again, then change those. "
+                + e.getMessage(),
+            e);
+      }
       throw new IllegalStateException("The Git Sync settings were not saved. " + e.getMessage(), e);
     }
-    storeAll(updated);
+  }
+
+  /**
+   * Stores one setting on top of what the plugin already has, and returns the result.
+   *
+   * @throws IllegalStateException if the setting cannot be stored
+   */
+  static Properties save(Properties before, String key, String value) {
+    Properties one = new Properties();
+    one.setProperty(key, value);
+    try {
+      store(one);
+    } catch (RuntimeException e) {
+      one.setProperty(key, before.getProperty(key, ""));
+      try {
+        store(one);
+      } catch (RuntimeException restore) {
+        e.addSuppressed(restore);
+      }
+      throw e;
+    }
+    Properties updated = new Properties();
+    updated.putAll(before);
+    updated.putAll(one);
     return updated;
   }
 
@@ -125,7 +160,7 @@ final class SettingsStore {
   }
 
   /** Writes these settings and leaves the others, because a full save deletes them all first. */
-  static void store(Properties properties) {
+  private static void store(Properties properties) {
     Exception cause = null;
     try {
       ExtensionController extensions = ControllerFactory.getFactory().createExtensionController();
@@ -139,10 +174,7 @@ final class SettingsStore {
     } catch (Exception e) {
       cause = e;
     }
-    throw new IllegalStateException(
-        "The Git Sync settings could not be stored. The database may hold any credential or API"
-            + " key in this save in clear, so save again, then change them",
-        cause);
+    throw new IllegalStateException("The settings could not be stored in the database", cause);
   }
 
   /**
@@ -215,7 +247,7 @@ final class SettingsStore {
     safe.putAll(properties);
     try {
       protectSecrets(safe);
-    } catch (IllegalStateException e) {
+    } catch (RuntimeException e) {
       logger.error("Removed the stored secrets that are in clear. Set them again", e);
       for (String key : SECRETS) {
         if (!safe.getProperty(key, "").isEmpty()
@@ -234,7 +266,7 @@ final class SettingsStore {
     if (!changed.isEmpty()) {
       try {
         store(changed);
-      } catch (IllegalStateException e) {
+      } catch (RuntimeException e) {
         logger.error("Could not replace a secret that is stored in clear", e);
       }
     }
@@ -246,22 +278,11 @@ final class SettingsStore {
    * becomes the credential, still in clear for the caller to encrypt.
    */
   private static void moveSecretFromUrl(Properties properties) {
-    String url = properties.getProperty(GitSyncProperties.REMOTE_URL, "");
-    if (!GitSyncProperties.hasSecretInUrl(url)) {
+    RemoteUrl url = RemoteUrl.parse(properties.getProperty(GitSyncProperties.REMOTE_URL, ""));
+    if (!url.hasSecret()) {
       return;
     }
-    URIish uri;
-    try {
-      uri = new URIish(url.trim());
-    } catch (URISyntaxException e) {
-      properties.setProperty(GitSyncProperties.REMOTE_URL, GitRepoManager.sanitiseUrl(url.trim()));
-      warnToChange(GitSyncProperties.REMOTE_URL);
-      return;
-    }
-    boolean ssh = "ssh".equalsIgnoreCase(uri.getScheme());
-    properties.setProperty(
-        GitSyncProperties.REMOTE_URL,
-        uri.setUser(ssh ? uri.getUser() : null).setPass(null).toString());
+    properties.setProperty(GitSyncProperties.REMOTE_URL, url.withoutSecret());
     warnToChange(GitSyncProperties.REMOTE_URL);
     CredentialType type =
         CredentialType.parse(properties.getProperty(GitSyncProperties.CREDENTIAL_TYPE));
@@ -269,16 +290,15 @@ final class SettingsStore {
         type.requiresUsernamePassword()
             && !properties.getProperty(GitSyncProperties.CREDENTIAL_USERNAME, "").isBlank()
             && !properties.getProperty(GitSyncProperties.CREDENTIAL_PASSWORD, "").isEmpty();
-    if (ssh || replaced) {
+    // Git cannot sign in without a user name.
+    if (!url.isHttp() || replaced || url.user().isEmpty()) {
       return;
     }
     // Some hosts take a token as the user name, with no password or a fixed one.
-    boolean tokenIsUser =
-        uri.getPass() == null || uri.getPass().isEmpty() || "x-oauth-basic".equals(uri.getPass());
+    boolean tokenIsUser = url.password().isEmpty() || "x-oauth-basic".equals(url.password());
+    properties.setProperty(GitSyncProperties.CREDENTIAL_USERNAME, tokenIsUser ? "git" : url.user());
     properties.setProperty(
-        GitSyncProperties.CREDENTIAL_USERNAME, tokenIsUser ? "git" : uri.getUser());
-    properties.setProperty(
-        GitSyncProperties.CREDENTIAL_PASSWORD, tokenIsUser ? uri.getUser() : uri.getPass());
+        GitSyncProperties.CREDENTIAL_PASSWORD, tokenIsUser ? url.user() : url.password());
     if (!type.requiresUsernamePassword()) {
       properties.setProperty(GitSyncProperties.CREDENTIAL_TYPE, CredentialType.HTTPS_TOKEN.name());
     }

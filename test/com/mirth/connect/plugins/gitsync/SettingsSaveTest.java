@@ -41,12 +41,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
-import java.util.TreeMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 
 import javax.servlet.http.HttpServletRequest;
 import javax.servlet.http.HttpSession;
@@ -75,7 +76,7 @@ class SettingsSaveTest {
     @TempDir
     Path root;
 
-    private final Map<String, String> table = new TreeMap<>();
+    private final Map<String, String> table = new ConcurrentSkipListMap<>();
     private final List<ServerEvent> events = new ArrayList<>();
     private final List<AutoCloseable> mocks = new ArrayList<>();
     private final Set<String> denied = new HashSet<>();
@@ -426,6 +427,91 @@ class SettingsSaveTest {
         assertEquals("dev", plugin.getStatus().getEnvironmentName());
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aSaveThatCannotBeReadBackLeavesTheEarlierSettings(boolean merge) throws Throwable {
+        start(HIDDEN);
+        Properties old = storedNow();
+        // A replica that lags for longer than the plugin waits.
+        doAnswer(call -> old).when(EXTENSIONS).getPluginProperties(anyString(), any());
+        assertThrows(MirthApiException.class,
+                () -> save(merge, GitSyncProperties.ENVIRONMENT_NAME, "uat",
+                        GitSyncProperties.CREDENTIAL_PASSWORD, "new", "newSetting", "x"));
+        for (String key : old.stringPropertyNames()) {
+            assertEquals(old.getProperty(key), table.get(key), key);
+        }
+        assertEquals("", table.get("newSetting"));
+        assertEquals("dev", plugin.getStatus().getEnvironmentName());
+
+        assertThrows(MirthApiException.class, () -> gitSync("setApiKey", "new"));
+        assertEquals("{enc}yek~", table.get(GitSyncProperties.API_KEY));
+        assertEquals("key", plugin.getApiKey());
+    }
+
+    @Test
+    void anUnexpectedFaultWhileProtectingASecretNeverStopsThePlugin() throws Throwable {
+        start(HIDDEN);
+        try (MockedStatic<CredentialStore> broken =
+                mockStatic(CredentialStore.class, Mockito.CALLS_REAL_METHODS)) {
+            broken.when(() -> CredentialStore.encrypt(any()))
+                    .thenThrow(new NullPointerException("fault"));
+            assertThrows(MirthApiException.class, () -> save(true, GitSyncProperties.API_KEY,
+                    TOKEN, GitSyncProperties.ENVIRONMENT_NAME, "uat"));
+            assertEquals("{enc}yek~", table.get(GitSyncProperties.API_KEY));
+            assertEquals("dev", table.get(GitSyncProperties.ENVIRONMENT_NAME));
+
+            table.put(GitSyncProperties.API_KEY, TOKEN);
+            plugin.init(storedNow());
+            assertFalse(table.containsValue(TOKEN), table.toString());
+            assertTrue(plugin.isApiKeyConfigured());
+        }
+    }
+
+    @Test
+    void twoSavesAtOnceKeepBothChanges() throws Throwable {
+        start(HIDDEN);
+        ControllerFactory factory = ControllerFactory.getFactory();
+        Properties second = new Properties();
+        second.setProperty(GitSyncProperties.DRIFT_BRANCH_PATTERN, "second");
+        List<Throwable> failures = Collections.synchronizedList(new ArrayList<>());
+        Thread other = new Thread(() -> {
+            // A static mock covers one thread only.
+            try (var factoryStatic = mockStatic(ControllerFactory.class);
+                    var configurationStatic = mockStatic(ConfigurationController.class)) {
+                factoryStatic.when(ControllerFactory::getFactory).thenReturn(factory);
+                configurationStatic.when(ConfigurationController::getInstance)
+                        .thenReturn(configuration);
+                EXTENSIONS.setPluginProperties("Git Sync", second, true);
+                plugin.update(second);
+            } catch (Throwable e) {
+                failures.add(e);
+            }
+        });
+        Properties first = new Properties();
+        first.setProperty(GitSyncProperties.ENVIRONMENT_NAME, "first");
+        doAnswer(call -> {
+            Properties written = call.getArgument(1);
+            if (written.size() > 1 && other.getState() == Thread.State.NEW) {
+                // The plugin now stores the first save, so start the second one.
+                other.start();
+                other.join(500);
+            }
+            written.forEach((k, v) -> table.put((String) k, (String) v));
+            return null;
+        }).when(EXTENSIONS).setPluginProperties(anyString(), any(), anyBoolean());
+        plugin.update(first);
+        other.join();
+
+        assertEquals(List.of(), failures);
+        assertEquals("first", table.get(GitSyncProperties.ENVIRONMENT_NAME));
+        assertEquals("second", table.get(GitSyncProperties.DRIFT_BRANCH_PATTERN));
+        assertEquals("first", plugin.getStatus().getEnvironmentName());
+        // The next save writes everything that the plugin holds.
+        plugin.update(new Properties());
+        assertEquals("second", table.get(GitSyncProperties.DRIFT_BRANCH_PATTERN));
+        assertEquals("{enc}yek~", table.get(GitSyncProperties.API_KEY));
+    }
+
     @Test
     void anUpgradeEncryptsWhatAnEarlierVersionLeftInClear() throws Exception {
         start(GitSyncProperties.API_KEY, TOKEN, GitSyncProperties.CREDENTIAL_PASSWORD, "secret");
@@ -455,6 +541,26 @@ class SettingsSaveTest {
         "https://org@h.invalid/r.git,bob,kept,https://h.invalid/r.git,bob,kept,HTTPS_BASIC",
         "ssh://git:dummy-token@h.invalid/r.git,,,ssh://git@h.invalid/r.git,,,NONE",
         "git@h.invalid:org/r.git,,,git@h.invalid:org/r.git,,,NONE",
+        "git:dummy-token@h.invalid:org/r.git,,,git@h.invalid:org/r.git,,,NONE",
+        "HTTPS://alice:dummy-token@h.invalid/r.git,,,HTTPS://h.invalid/r.git,alice,dummy-token,"
+                + "HTTPS_TOKEN",
+        "Https://dummy-token@h.invalid/r.git,,,Https://h.invalid/r.git,git,dummy-token,"
+                + "HTTPS_TOKEN",
+        "https://a%2Bb+c:dummy%2Dtoken@h.invalid/r.git,,,https://h.invalid/r.git,a+b+c,"
+                + "dummy-token,HTTPS_TOKEN",
+        "https://alice:100%dummy-token@h.invalid/r.git,,,https://h.invalid/r.git,alice,"
+                + "100%dummy-token,HTTPS_TOKEN",
+        // Git cannot sign in with these, so there is no credential to keep.
+        "https://@h.invalid/r.git,,,https://h.invalid/r.git,,,NONE",
+        "https://:@h.invalid/r.git,,,https://h.invalid/r.git,,,NONE",
+        "https://:dummy-token@h.invalid/r.git,,,https://h.invalid/r.git,,,NONE",
+        "SSH://git:dummy-token@h.invalid/r.git,,,SSH://git@h.invalid/r.git,,,NONE",
+        "ssh://:dummy-token@h.invalid/r.git,,,ssh://h.invalid/r.git,,,NONE",
+        "git+ssh://git:dummy-token@h.invalid/r.git,,,git+ssh://git@h.invalid/r.git,,,NONE",
+        "ssh+git://git:dummy-token@h.invalid/r.git,,,ssh+git://git@h.invalid/r.git,,,NONE",
+        "sftp://git:dummy-token@h.invalid/r.git,,,sftp://git@h.invalid/r.git,,,NONE",
+        "ftp://git:dummy-token@h.invalid/r.git,,,ftp://git@h.invalid/r.git,,,NONE",
+        "sftp://git@h.invalid/r.git,,,sftp://git@h.invalid/r.git,,,NONE",
         "https://h.invalid/a@b.git,,,https://h.invalid/a@b.git,,,NONE"})
     void aSecretInTheRemoteUrlBecomesTheCredential(String url, String user, String password,
             String cleanUrl, String newUser, String newPassword, String type) throws Throwable {

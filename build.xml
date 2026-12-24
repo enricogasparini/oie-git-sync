@@ -169,6 +169,7 @@
             <include name="com/mirth/connect/plugins/gitsync/GitSyncProperties.class" />
             <include name="com/mirth/connect/plugins/gitsync/NodeRole.class" />
             <include name="com/mirth/connect/plugins/gitsync/CredentialType.class" />
+            <include name="com/mirth/connect/plugins/gitsync/RemoteUrl.class" />
             <include name="com/mirth/connect/plugins/gitsync/model/**" />
         </jar>
 
@@ -188,6 +189,7 @@
             <exclude name="com/mirth/connect/plugins/gitsync/GitSyncProperties.class" />
             <exclude name="com/mirth/connect/plugins/gitsync/NodeRole.class" />
             <exclude name="com/mirth/connect/plugins/gitsync/CredentialType.class" />
+            <exclude name="com/mirth/connect/plugins/gitsync/RemoteUrl.class" />
             <exclude name="com/mirth/connect/plugins/gitsync/GitSyncClient.class" />
             <exclude name="com/mirth/connect/plugins/gitsync/GitSyncSettingsPanel*.class" />
             <exclude name="com/mirth/connect/plugins/gitsync/model/**" />
