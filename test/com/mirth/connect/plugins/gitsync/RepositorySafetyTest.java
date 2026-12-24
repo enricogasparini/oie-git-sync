@@ -341,6 +341,21 @@ class RepositorySafetyTest {
         assertNotNull(commit(BRANCH, "channels/a.xml"));
     }
 
+    // --- Imports of a named commit ---
+
+    @Test
+    void importsOnlyAFullCommitHashThatIsOnTheBaseBranch() throws Exception {
+        manager.init(url);
+        String base = manager.fetchAndReset();
+        String feature = commit(BRANCH, "channels/a.xml");
+        for (String refused : List.of("main", "origin/" + BRANCH, "HEAD", base.substring(0, 12),
+                feature, "1".repeat(40), base + "~0")) {
+            assertThrows(IOException.class, () -> manager.fetchAndReset(refused), refused);
+        }
+        pushFromOutside("HEAD:refs/heads/other");
+        assertEquals(base, manager.fetchAndReset(base));
+    }
+
     // --- Deletions ---
 
     @ParameterizedTest

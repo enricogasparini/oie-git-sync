@@ -582,7 +582,8 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     applyButton.addActionListener(
         e -> {
           dialog.dispose();
-          executeImport(fresh, deployCheckbox.isSelected(), apiKey);
+          executeImport(
+              applyRequest(fresh, deployCheckbox.isSelected(), preview.getCommitHash()), apiKey);
         });
 
     dialog.setVisible(true);
@@ -602,22 +603,28 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     return text.toString();
   }
 
-  private void executeImport(boolean fresh, boolean deploy, String apiKey) {
+  /** Returns the request that applies a preview. It names the commit that the preview read. */
+  static PromotionRequest applyRequest(boolean fresh, boolean deploy, String previewedCommit) {
+    PromotionRequest request = new PromotionRequest();
+    request.setOverwrite(true);
+    request.setDryRun(false);
+    request.setFresh(fresh);
+    request.setDeploy(deploy);
+    request.setCommitHash(previewedCommit);
+    return request;
+  }
+
+  private void executeImport(PromotionRequest request, String apiKey) {
     final String workingId = parent.startWorking("Importing from Git...");
     SwingWorker<PromotionResult, Void> worker =
         new SwingWorker<PromotionResult, Void>() {
           @Override
           public PromotionResult doInBackground() {
             try {
-              PromotionRequest req = new PromotionRequest();
-              req.setOverwrite(true);
-              req.setDryRun(false);
-              req.setFresh(fresh);
-              req.setDeploy(deploy);
               return parent
                   .mirthClient
                   .getServlet(GitSyncServletInterface.class, null, apiKeyHeader(apiKey))
-                  .promote(req);
+                  .promote(request);
             } catch (Exception e) {
               parent.alertThrowable(parent, e);
               return null;

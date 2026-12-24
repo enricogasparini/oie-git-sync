@@ -31,6 +31,7 @@ import org.eclipse.jgit.api.errors.GitAPIException;
 import org.eclipse.jgit.api.errors.TransportException;
 import org.eclipse.jgit.diff.DiffEntry;
 import org.eclipse.jgit.dircache.DirCache;
+import org.eclipse.jgit.errors.IncorrectObjectTypeException;
 import org.eclipse.jgit.errors.MissingObjectException;
 import org.eclipse.jgit.lib.FileMode;
 import org.eclipse.jgit.lib.ObjectId;
@@ -947,13 +948,7 @@ public class GitRepoManager {
       checkoutBaseBranch();
 
       if (targetCommitHash != null && !targetCommitHash.isBlank()) {
-        // resolve() parses any full-length hex string without checking existence, so verify the
-        // object is actually present — a typo'd pin must fail loudly, not promote HEAD.
-        ObjectId target = git.getRepository().resolve(targetCommitHash);
-        if (target == null || !git.getRepository().getObjectDatabase().has(target)) {
-          throw new IOException(
-              "Commit '" + targetCommitHash + "' could not be resolved in the local repository");
-        }
+        ObjectId target = requireOnBase(targetCommitHash.trim());
         if (git.getRepository().exactRef("refs/remotes/" + remoteName + "/" + branch) != null) {
           git.reset().setMode(ResetCommand.ResetType.HARD).setRef(target.getName()).call();
         } else {
@@ -984,6 +979,22 @@ public class GitRepoManager {
     } finally {
       gitLock.unlock();
     }
+  }
+
+  /** Returns the commit if this is its full hash and the base branch contains it. */
+  private ObjectId requireOnBase(String hash) throws IOException {
+    if (!ObjectId.isId(hash)) {
+      throw new IOException("'" + hash + "' is not a full 40-character commit hash");
+    }
+    ObjectId commit = ObjectId.fromString(hash);
+    try {
+      if (contains(remoteTip(branch), commit)) {
+        return commit;
+      }
+    } catch (MissingObjectException | IncorrectObjectTypeException e) {
+      logger.debug("Commit {} is not in the clone", hash, e);
+    }
+    throw new IOException("Commit " + hash + " is not on the base branch '" + branch + "'");
   }
 
   /**
