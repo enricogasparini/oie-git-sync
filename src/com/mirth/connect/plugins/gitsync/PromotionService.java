@@ -10,9 +10,12 @@ import com.mirth.connect.model.Channel;
 import com.mirth.connect.model.ChannelGroup;
 import com.mirth.connect.model.ChannelMetadata;
 import com.mirth.connect.model.ChannelTag;
+import com.mirth.connect.model.InvalidChannel;
 import com.mirth.connect.model.ServerEventContext;
 import com.mirth.connect.model.codetemplates.CodeTemplate;
 import com.mirth.connect.model.codetemplates.CodeTemplateLibrary;
+import com.mirth.connect.model.codetemplates.CodeTemplateLibrarySaveResult;
+import com.mirth.connect.model.codetemplates.CodeTemplateLibrarySaveResult.CodeTemplateUpdateResult;
 import com.mirth.connect.model.converters.ObjectXMLSerializer;
 import com.mirth.connect.plugins.gitsync.model.PromotionRequest;
 import com.mirth.connect.plugins.gitsync.model.PromotionResult;
@@ -38,6 +41,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Stream;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -48,6 +52,10 @@ import org.apache.logging.log4j.Logger;
 class PromotionService {
 
   private static final Logger logger = LogManager.getLogger(PromotionService.class);
+
+  private static final String REVISION_DIFFERS =
+      "the revision number of a changed item differs on the target, which is normal between"
+          + " servers. To replace the target's copy, send overwrite as true";
 
   private final GitRepoManager repoManager;
   private final ArtifactSerializer serializer;
@@ -185,50 +193,81 @@ class PromotionService {
   }
 
   private void previewChannels(Set<String> channelIds, String commit, PromotionResult result) {
-    Path channelsDir = repoManager.getRepoPath().resolve("channels");
     for (String channelId : channelIds) {
-      Path channelXml = channelsDir.resolve(channelId).resolve("channel.xml");
-      if (Files.exists(channelXml)) {
-        try {
-          Channel channel = serializer.deserializeChannel(channelXml);
+      try {
+        if (isGone(channelDir(channelId))) {
+          result.addRecord(
+              SyncRecord.success(
+                  ArtifactType.CHANNEL, Action.REMOVE, channelId, channelId, commit));
+        } else {
+          Channel channel = readChannel(channelId, result);
           result.addRecord(
               SyncRecord.success(
                   ArtifactType.CHANNEL, Action.PROMOTE, channelId, channel.getName(), commit));
-        } catch (Exception e) {
-          result.addRecord(
-              SyncRecord.failure(
-                  ArtifactType.CHANNEL,
-                  Action.PROMOTE,
-                  channelId,
-                  channelId,
-                  "Failed to deserialise: " + e.getMessage()));
         }
-      } else {
-        result.addRecord(
-            SyncRecord.success(ArtifactType.CHANNEL, Action.REMOVE, channelId, channelId, commit));
+      } catch (Exception e) {
+        addUnreadable(ArtifactType.CHANNEL, "Channel", channelId, e, result);
       }
     }
   }
 
   private void previewCodeTemplateLibraries(
       Set<String> libraryIds, String commit, PromotionResult result) {
-    Path codeTmplDir = repoManager.getRepoPath().resolve("code-templates");
     for (String libraryId : libraryIds) {
-      Path libXml = codeTmplDir.resolve(libraryId).resolve("library.xml");
-      Action action = Files.exists(libXml) ? Action.PROMOTE : Action.REMOVE;
-      result.addRecord(
-          SyncRecord.success(
-              ArtifactType.CODE_TEMPLATE_LIBRARY, action, libraryId, libraryId, commit));
+      try {
+        if (isGone(libraryDir(libraryId))) {
+          result.addRecord(
+              SyncRecord.success(
+                  ArtifactType.CODE_TEMPLATE_LIBRARY, Action.REMOVE, libraryId, libraryId, commit));
+          continue;
+        }
+        CodeTemplateLibrary library = readLibrary(libraryId);
+        for (CodeTemplate template : library.getCodeTemplates()) {
+          if (!CodeTemplateContent.hasContent(template)) {
+            warnNoContent(libraryId, template, result);
+          }
+        }
+        result.addRecord(
+            SyncRecord.success(
+                ArtifactType.CODE_TEMPLATE_LIBRARY,
+                Action.PROMOTE,
+                libraryId,
+                library.getName(),
+                commit));
+      } catch (Exception e) {
+        addUnreadable(
+            ArtifactType.CODE_TEMPLATE_LIBRARY, "Code template library", libraryId, e, result);
+      }
     }
   }
 
+  private static void warnNoContent(
+      String libraryId, CodeTemplate template, PromotionResult result) {
+    String warning =
+        "Code template "
+            + template.getId()
+            + " in library "
+            + libraryId
+            + " has no code in Git, so the import skips it and leaves any copy on this server as it"
+            + " is. Take a full snapshot on the source server, merge it, then import again.";
+    logger.warn(LogSanitiser.clean(warning));
+    result.addWarning(warning);
+  }
+
   private void previewChannelGroups(Set<String> groupIds, String commit, PromotionResult result) {
-    Path groupsDir = repoManager.getRepoPath().resolve("channel-groups");
     for (String groupId : groupIds) {
-      Path groupXml = groupsDir.resolve(groupId + ".xml");
-      Action action = Files.exists(groupXml) ? Action.PROMOTE : Action.REMOVE;
-      result.addRecord(
-          SyncRecord.success(ArtifactType.CHANNEL_GROUP, action, groupId, groupId, commit));
+      try {
+        boolean gone = !Files.exists(groupFile(groupId));
+        result.addRecord(
+            SyncRecord.success(
+                ArtifactType.CHANNEL_GROUP,
+                gone ? Action.REMOVE : Action.PROMOTE,
+                groupId,
+                gone ? groupId : readGroup(groupId).getName(),
+                commit));
+      } catch (Exception e) {
+        addUnreadable(ArtifactType.CHANNEL_GROUP, "Channel group", groupId, e, result);
+      }
     }
   }
 
@@ -239,6 +278,103 @@ class PromotionService {
           SyncRecord.success(
               ArtifactType.GLOBAL_SCRIPT, Action.PROMOTE, "global", "Global Scripts", commit));
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Reading from Git. A file that is missing or unreadable must never pass for a deletion.
+  // ---------------------------------------------------------------------------
+
+  private Path channelDir(String channelId) {
+    return repoManager.getRepoPath().resolve("channels").resolve(channelId);
+  }
+
+  private Path libraryDir(String libraryId) {
+    return repoManager.getRepoPath().resolve("code-templates").resolve(libraryId);
+  }
+
+  private Path groupFile(String groupId) {
+    return repoManager.getRepoPath().resolve("channel-groups").resolve(groupId + ".xml");
+  }
+
+  /** Returns true if Git no longer has any file of the artefact, which means someone deleted it. */
+  private static boolean isGone(Path artefactDir) throws IOException {
+    if (!Files.isDirectory(artefactDir)) {
+      return true;
+    }
+    try (Stream<Path> files = Files.walk(artefactDir)) {
+      return files.noneMatch(Files::isRegularFile);
+    }
+  }
+
+  private Channel readChannel(String channelId, PromotionResult result) throws IOException {
+    Path channelXml = channelDir(channelId).resolve("channel.xml");
+    if (!Files.isRegularFile(channelXml)) {
+      throw new IOException("its folder in Git has no channel.xml");
+    }
+    Channel channel = serializer.deserializeChannel(channelXml);
+    // The engine's serialiser returns this instead of an error. The engine can store it, and it
+    // works once the server has what it needs.
+    if (channel instanceof InvalidChannel) {
+      Channel onTarget =
+          ControllerFactory.getFactory().createChannelController().getChannelById(channelId);
+      if (onTarget != null && !(onTarget instanceof InvalidChannel)) {
+        throw new IOException(
+            "channel.xml in Git is not valid on this server, which may lack an extension, and the"
+                + " server already has a working copy of the channel");
+      }
+      result.addWarning(
+          "Channel "
+              + channelId
+              + " ('"
+              + channel.getName()
+              + "') is not valid on this server, which may lack an extension. The import stores it"
+              + " but does not deploy it. Check the server log.");
+    }
+    return channel;
+  }
+
+  /** Reads a library with all its templates, including any that hold only an ID. */
+  private CodeTemplateLibrary readLibrary(String libraryId) throws IOException {
+    Path libraryXml = libraryDir(libraryId).resolve("library.xml");
+    if (!Files.isRegularFile(libraryXml)) {
+      throw new IOException("its folder in Git has no library.xml");
+    }
+    CodeTemplateLibrary library =
+        ObjectXMLSerializer.getInstance()
+            .deserialize(
+                Files.readString(libraryXml, StandardCharsets.UTF_8), CodeTemplateLibrary.class);
+    if (!libraryId.equals(library.getId())) {
+      throw new IOException("library.xml in Git has the ID of another library");
+    }
+    Set<String> missing = CodeTemplateContent.listedIds(library);
+    // Older versions left the files of moved and deleted templates behind, so ignore the rest.
+    List<CodeTemplate> templates = CodeTemplateContent.readTemplates(libraryDir(libraryId));
+    templates.removeIf(template -> !missing.contains(template.getId()));
+    library.setCodeTemplates(templates);
+    missing.removeAll(CodeTemplateContent.listedIds(library));
+    if (!missing.isEmpty()) {
+      throw new IOException("Git has no file for its code template " + String.join(", ", missing));
+    }
+    return library;
+  }
+
+  private ChannelGroup readGroup(String groupId) throws IOException {
+    ChannelGroup group =
+        ObjectXMLSerializer.getInstance()
+            .deserialize(
+                Files.readString(groupFile(groupId), StandardCharsets.UTF_8), ChannelGroup.class);
+    if (!groupId.equals(group.getId())) {
+      throw new IOException("its file in Git has the ID of another group");
+    }
+    return group;
+  }
+
+  private static void addUnreadable(
+      ArtifactType type, String label, String id, Exception e, PromotionResult result) {
+    logger.error("Could not read {} {} from Git", label, LogSanitiser.clean(id), e);
+    String reason = "could not be read from Git: " + e.getMessage();
+    result.addRecord(SyncRecord.failure(type, Action.PROMOTE, id, id, reason));
+    result.addError(label + " " + id + " " + reason);
   }
 
   // ---------------------------------------------------------------------------
@@ -277,43 +413,63 @@ class PromotionService {
 
     ChannelController channelController = ControllerFactory.getFactory().createChannelController();
     ConfigurationController configController = ConfigurationController.getInstance();
-    Path channelsDir = repoManager.getRepoPath().resolve("channels");
 
+    // Read everything first: remove no channel unless Git is readable throughout.
+    Map<String, Channel> channels = new LinkedHashMap<>();
+    List<String> removedIds = new ArrayList<>();
+    boolean unreadable = false;
     for (String channelId : channelIds) {
-      Path channelXml = channelsDir.resolve(channelId).resolve("channel.xml");
-
-      if (Files.exists(channelXml)) {
-        try {
-          Channel channel = serializer.deserializeChannel(channelXml);
-          preserveTargetMetadata(channel, configController);
-          boolean updated =
-              channelController.updateChannel(
-                  channel,
-                  ServerEventContext.SYSTEM_USER_EVENT_CONTEXT,
-                  request.isOverwrite(),
-                  null);
-          if (updated) {
-            result.addRecord(
-                SyncRecord.success(
-                    ArtifactType.CHANNEL, Action.PROMOTE, channelId, channel.getName(), commit));
-            deployChannelIds.add(channelId);
-          } else {
-            String reason =
-                "Skipped: channel is locally modified on the target and overwrite=false";
-            result.addRecord(
-                SyncRecord.failure(
-                    ArtifactType.CHANNEL, Action.PROMOTE, channelId, channel.getName(), reason));
-            result.addError("Channel " + channelId + ": " + reason);
-          }
-        } catch (Exception e) {
-          logger.error("Failed to import channel {} during promotion", channelId, e);
-          result.addRecord(
-              SyncRecord.failure(
-                  ArtifactType.CHANNEL, Action.PROMOTE, channelId, channelId, e.getMessage()));
-          result.addError("Channel " + channelId + ": " + e.getMessage());
+      try {
+        if (isGone(channelDir(channelId))) {
+          removedIds.add(channelId);
+        } else {
+          channels.put(channelId, readChannel(channelId, result));
         }
+      } catch (Exception e) {
+        unreadable = true;
+        addUnreadable(ArtifactType.CHANNEL, "Channel", channelId, e, result);
+      }
+    }
+
+    for (String channelId : removedIds) {
+      if (unreadable) {
+        String reason = "Not removed, because another channel could not be read from Git";
+        result.addRecord(
+            SyncRecord.failure(ArtifactType.CHANNEL, Action.REMOVE, channelId, channelId, reason));
+        result.addError("Channel " + channelId + ": " + reason);
       } else {
         removeChannel(channelController, channelId, commit, result);
+      }
+    }
+
+    for (Map.Entry<String, Channel> entry : channels.entrySet()) {
+      String channelId = entry.getKey();
+      Channel channel = entry.getValue();
+      try {
+        preserveTargetMetadata(channel, configController);
+        boolean updated =
+            channelController.updateChannel(
+                channel, ServerEventContext.SYSTEM_USER_EVENT_CONTEXT, request.isOverwrite(), null);
+        if (updated) {
+          result.addRecord(
+              SyncRecord.success(
+                  ArtifactType.CHANNEL, Action.PROMOTE, channelId, channel.getName(), commit));
+          if (!(channel instanceof InvalidChannel)) {
+            deployChannelIds.add(channelId);
+          }
+        } else {
+          String reason = "Skipped: channel is locally modified on the target and overwrite=false";
+          result.addRecord(
+              SyncRecord.failure(
+                  ArtifactType.CHANNEL, Action.PROMOTE, channelId, channel.getName(), reason));
+          result.addError("Channel " + channelId + ": " + reason);
+        }
+      } catch (Exception e) {
+        logger.error("Failed to import channel {} during promotion", channelId, e);
+        result.addRecord(
+            SyncRecord.failure(
+                ArtifactType.CHANNEL, Action.PROMOTE, channelId, channelId, e.getMessage()));
+        result.addError("Channel " + channelId + ": " + e.getMessage());
       }
     }
   }
@@ -345,7 +501,17 @@ class PromotionService {
       PromotionResult result) {
     try {
       Channel existing = channelController.getChannelById(channelId);
-      if (existing != null) {
+      if (existing != null
+          && ControllerFactory.getFactory().createEngineController().isDeployed(channelId)) {
+        // The engine only logs a warning and keeps the channel.
+        result.addWarning(
+            "Channel "
+                + channelId
+                + " ('"
+                + existing.getName()
+                + "') is deployed, so the import did not remove it. Undeploy it and delete it"
+                + " yourself, because later imports do not try again.");
+      } else if (existing != null) {
         channelController.removeChannel(existing, ServerEventContext.SYSTEM_USER_EVENT_CONTEXT);
         result.addRecord(
             SyncRecord.success(
@@ -369,55 +535,159 @@ class PromotionService {
     try {
       CodeTemplateController ctController =
           ControllerFactory.getFactory().createCodeTemplateController();
-      List<CodeTemplateLibrary> updatedLibraries = new ArrayList<>();
-      List<CodeTemplate> updatedTemplates = new ArrayList<>();
-      Map<String, Set<String>> gitTemplateIdsByLibrary = new LinkedHashMap<>();
+      Map<String, CodeTemplateLibrary> updatedLibraries = new LinkedHashMap<>();
       Set<String> removedLibraryIds = new HashSet<>();
-
+      boolean unreadable = false;
       for (String libraryId : libraryIds) {
-        Path libDir = repoManager.getRepoPath().resolve("code-templates").resolve(libraryId);
-        Path libXml = libDir.resolve("library.xml");
-        if (Files.exists(libXml)) {
-          deserialiseAndCollectLibrary(
-              libDir,
-              libXml,
-              libraryId,
-              commit,
-              result,
-              updatedLibraries,
-              updatedTemplates,
-              gitTemplateIdsByLibrary);
-        } else {
-          removedLibraryIds.add(libraryId);
-          result.addRecord(
-              SyncRecord.success(
-                  ArtifactType.CODE_TEMPLATE_LIBRARY, Action.REMOVE, libraryId, libraryId, commit));
+        try {
+          if (isGone(libraryDir(libraryId))) {
+            removedLibraryIds.add(libraryId);
+          } else {
+            updatedLibraries.put(libraryId, readLibrary(libraryId));
+          }
+        } catch (Exception e) {
+          unreadable = true;
+          addUnreadable(
+              ArtifactType.CODE_TEMPLATE_LIBRARY, "Code template library", libraryId, e, result);
         }
       }
-
-      if (!updatedLibraries.isEmpty() || !removedLibraryIds.isEmpty()) {
-        // The engine treats the library list as the COMPLETE set and deletes any library not in
-        // it, so the changed libraries must be merged with the unchanged existing ones. Template
-        // content is only persisted from the updatedCodeTemplates parameter; the bodies set on
-        // the library objects are replaced with ID stubs by the engine.
-        List<CodeTemplateLibrary> existing = ctController.getLibraries(null, false);
-        List<CodeTemplateLibrary> completeLibraries =
-            mergeLibraries(existing, updatedLibraries, removedLibraryIds);
-        Set<String> removedTemplateIds =
-            computeRemovedTemplateIds(existing, removedLibraryIds, gitTemplateIdsByLibrary);
-
-        ctController.updateLibrariesAndTemplates(
-            completeLibraries,
-            removedLibraryIds,
-            updatedTemplates,
-            removedTemplateIds,
-            ServerEventContext.SYSTEM_USER_EVENT_CONTEXT,
-            request.isOverwrite());
+      if (unreadable) {
+        // A template missing from one library may have moved to the one that cannot be read.
+        result.addError(
+            "Code templates: imported and removed none, because Git could not be read in full");
+        return;
       }
+
+      List<CodeTemplate> updatedTemplates = new ArrayList<>();
+      Map<String, Set<String>> gitTemplateIdsByLibrary = new LinkedHashMap<>();
+      for (Map.Entry<String, CodeTemplateLibrary> entry : updatedLibraries.entrySet()) {
+        CodeTemplateLibrary library = entry.getValue();
+        // These include templates without content, so the target keeps its copy of them.
+        gitTemplateIdsByLibrary.put(entry.getKey(), CodeTemplateContent.listedIds(library));
+        List<CodeTemplate> listed = new ArrayList<>();
+        for (CodeTemplate template : library.getCodeTemplates()) {
+          if (CodeTemplateContent.hasContent(template)) {
+            updatedTemplates.add(template);
+            listed.add(template);
+          } else {
+            // The engine would store it as it is, which removes the code and then stops the build
+            // of every script that uses the library.
+            warnNoContent(entry.getKey(), template, result);
+            if (ctController.getCodeTemplateById(template.getId()) != null) {
+              listed.add(template);
+            }
+          }
+        }
+        library.setCodeTemplates(listed);
+      }
+
+      // The engine treats the library list as the COMPLETE set and deletes any library not in
+      // it, so the changed libraries must be merged with the unchanged existing ones. Template
+      // content is only persisted from the updatedCodeTemplates parameter; the bodies set on
+      // the library objects are replaced with ID stubs by the engine.
+      List<CodeTemplateLibrary> existing = new ArrayList<>();
+      for (CodeTemplateLibrary summary : ctController.getLibraries(null, false)) {
+        // getLibraries leaves out templates that the engine cannot read. Saving that list would
+        // drop them from their library.
+        CodeTemplateLibrary stored = ctController.getLibraryById(summary.getId());
+        existing.add(stored != null ? stored : summary);
+      }
+      Set<String> removedTemplateIds =
+          computeRemovedTemplateIds(existing, removedLibraryIds, gitTemplateIdsByLibrary);
+      List<CodeTemplateLibrary> completeLibraries =
+          mergeLibraries(existing, new ArrayList<>(updatedLibraries.values()), removedLibraryIds);
+      takeMovedTemplates(completeLibraries, gitTemplateIdsByLibrary);
+
+      CodeTemplateLibrarySaveResult saved =
+          ctController.updateLibrariesAndTemplates(
+              completeLibraries,
+              removedLibraryIds,
+              updatedTemplates,
+              removedTemplateIds,
+              ServerEventContext.SYSTEM_USER_EVENT_CONTEXT,
+              request.isOverwrite());
+      recordLibraryResults(
+          updatedLibraries, removedLibraryIds, gitTemplateIdsByLibrary, saved, commit, result);
     } catch (Exception e) {
       logger.error("Failed to import code template libraries during promotion", e);
       result.addError("Code templates: " + e.getMessage());
     }
+  }
+
+  /**
+   * Takes each template that a changed library holds in Git out of the unchanged libraries on the
+   * target. The engine refuses a template that is in two libraries, which happens if Git has only
+   * one side of a move.
+   */
+  private static void takeMovedTemplates(
+      List<CodeTemplateLibrary> libraries, Map<String, Set<String>> gitTemplateIdsByLibrary) {
+    Set<String> inGit = new HashSet<>();
+    gitTemplateIdsByLibrary.values().forEach(inGit::addAll);
+    for (CodeTemplateLibrary library : libraries) {
+      if (!gitTemplateIdsByLibrary.containsKey(library.getId())) {
+        library.setCodeTemplates(
+            new ArrayList<>(
+                library.getCodeTemplates().stream()
+                    .filter(t -> !inGit.contains(t.getId()))
+                    .toList()));
+      }
+    }
+  }
+
+  /** Records what the engine did. It reports a refusal in its result, not as an exception. */
+  private static void recordLibraryResults(
+      Map<String, CodeTemplateLibrary> updated,
+      Set<String> removedLibraryIds,
+      Map<String, Set<String>> gitTemplateIdsByLibrary,
+      CodeTemplateLibrarySaveResult saved,
+      String commit,
+      PromotionResult result) {
+    String refusal = null;
+    if (saved.isOverrideNeeded()) {
+      refusal = REVISION_DIFFERS;
+    } else if (!saved.isLibrariesSuccess()) {
+      refusal = "the engine refused the libraries: " + reason(saved.getLibrariesCause());
+    }
+    if (refusal != null) {
+      result.addError("Code templates: imported none, because " + refusal);
+    }
+
+    Set<String> failed = new HashSet<>();
+    for (Map.Entry<String, CodeTemplateUpdateResult> entry :
+        saved.getCodeTemplateResults().entrySet()) {
+      if (!entry.getValue().isSuccess()) {
+        failed.add(entry.getKey());
+        result.addError(
+            "Code template " + entry.getKey() + ": " + reason(entry.getValue().getCause()));
+      }
+    }
+
+    for (Map.Entry<String, CodeTemplateLibrary> entry : updated.entrySet()) {
+      String failure = refusal;
+      if (failure == null
+          && !Collections.disjoint(failed, gitTemplateIdsByLibrary.get(entry.getKey()))) {
+        failure = "A code template in the library was not imported";
+      }
+      result.addRecord(
+          libraryRecord(
+              Action.PROMOTE, entry.getKey(), entry.getValue().getName(), commit, failure));
+    }
+    for (String libraryId : removedLibraryIds) {
+      result.addRecord(libraryRecord(Action.REMOVE, libraryId, libraryId, commit, refusal));
+    }
+  }
+
+  private static SyncRecord libraryRecord(
+      Action action, String id, String name, String commit, String failure) {
+    return failure == null
+        ? SyncRecord.success(ArtifactType.CODE_TEMPLATE_LIBRARY, action, id, name, commit)
+        : SyncRecord.failure(ArtifactType.CODE_TEMPLATE_LIBRARY, action, id, name, failure);
+  }
+
+  private static String reason(Throwable cause) {
+    return cause != null && cause.getMessage() != null
+        ? cause.getMessage()
+        : "no reason given, see the server log";
   }
 
   /**
@@ -443,8 +713,9 @@ class PromotionService {
 
   /**
    * Computes the IDs of code templates that must be removed on the target: every template of a
-   * removed library, plus templates of an updated library that no longer have a file in Git.
-   * Package-private for testability.
+   * removed library, plus templates of an updated library that no longer have a file in Git. Keeps
+   * a template that another updated library has in Git, because it moved there. Package-private for
+   * testability.
    *
    * @param existing the target's current libraries with template ID stubs
    * @param removedLibraryIds libraries whose directory is gone from Git
@@ -475,61 +746,8 @@ class PromotionService {
         }
       }
     }
+    gitTemplateIdsByLibrary.values().forEach(removed::removeAll);
     return removed;
-  }
-
-  private void deserialiseAndCollectLibrary(
-      Path libDir,
-      Path libXml,
-      String libraryId,
-      String commit,
-      PromotionResult result,
-      List<CodeTemplateLibrary> librariesToUpdate,
-      List<CodeTemplate> templatesToUpdate,
-      Map<String, Set<String>> gitTemplateIdsByLibrary) {
-    try {
-      String xml = Files.readString(libXml, StandardCharsets.UTF_8);
-      CodeTemplateLibrary library =
-          (CodeTemplateLibrary)
-              ObjectXMLSerializer.getInstance().deserialize(xml, CodeTemplateLibrary.class);
-
-      List<CodeTemplate> templates = new ArrayList<>();
-      try (var s = Files.list(libDir)) {
-        for (Path tmplFile : s.toList()) {
-          Path fileNamePath = tmplFile.getFileName();
-          if (fileNamePath == null) {
-            continue;
-          }
-          String fileName = fileNamePath.toString();
-          if (!fileName.endsWith(".xml") || "library.xml".equals(fileName)) {
-            continue;
-          }
-          String tmplXml = Files.readString(tmplFile, StandardCharsets.UTF_8);
-          CodeTemplate tmpl =
-              (CodeTemplate)
-                  ObjectXMLSerializer.getInstance().deserialize(tmplXml, CodeTemplate.class);
-          templates.add(tmpl);
-        }
-      }
-      library.setCodeTemplates(templates);
-      librariesToUpdate.add(library);
-      templatesToUpdate.addAll(templates);
-      Set<String> templateIds = new HashSet<>();
-      for (CodeTemplate template : templates) {
-        templateIds.add(template.getId());
-      }
-      gitTemplateIdsByLibrary.put(libraryId, templateIds);
-      result.addRecord(
-          SyncRecord.success(
-              ArtifactType.CODE_TEMPLATE_LIBRARY,
-              Action.PROMOTE,
-              libraryId,
-              library.getName(),
-              commit));
-    } catch (Exception e) {
-      logger.error("Failed to deserialise code template library {}", libraryId, e);
-      result.addError("Code template library " + libraryId + ": " + e.getMessage());
-    }
   }
 
   private void importChannelGroups(
@@ -539,48 +757,61 @@ class PromotionService {
     }
 
     try {
-      Set<ChannelGroup> updatedGroups = new HashSet<>();
+      Set<ChannelGroup> updatedGroups = new LinkedHashSet<>();
       Set<String> removedGroupIds = new HashSet<>();
+      boolean unreadable = false;
 
       for (String groupId : groupIds) {
-        Path groupXml =
-            repoManager.getRepoPath().resolve("channel-groups").resolve(groupId + ".xml");
-        if (Files.exists(groupXml)) {
-          try {
-            String xml = Files.readString(groupXml, StandardCharsets.UTF_8);
-            ChannelGroup group =
-                (ChannelGroup)
-                    ObjectXMLSerializer.getInstance().deserialize(xml, ChannelGroup.class);
-            updatedGroups.add(group);
-            result.addRecord(
-                SyncRecord.success(
-                    ArtifactType.CHANNEL_GROUP, Action.PROMOTE, groupId, group.getName(), commit));
-          } catch (Exception e) {
-            logger.error("Failed to deserialise channel group {}", groupId, e);
-            result.addError("Channel group " + groupId + ": " + e.getMessage());
+        try {
+          if (Files.exists(groupFile(groupId))) {
+            updatedGroups.add(readGroup(groupId));
+          } else {
+            removedGroupIds.add(groupId);
           }
-        } else {
-          removedGroupIds.add(groupId);
-          result.addRecord(
-              SyncRecord.success(
-                  ArtifactType.CHANNEL_GROUP, Action.REMOVE, groupId, groupId, commit));
+        } catch (Exception e) {
+          unreadable = true;
+          addUnreadable(ArtifactType.CHANNEL_GROUP, "Channel group", groupId, e, result);
         }
       }
+      if (unreadable) {
+        result.addError(
+            "Channel groups: imported and removed none, because Git could not be read in full");
+        return;
+      }
 
-      if (!updatedGroups.isEmpty() || !removedGroupIds.isEmpty()) {
-        // The engine treats the passed set as the COMPLETE set of groups and deletes any group
-        // not in it, so the changed groups must be merged with the unchanged existing ones.
-        ChannelController channelController =
-            ControllerFactory.getFactory().createChannelController();
-        Set<ChannelGroup> completeGroups =
-            mergeGroups(channelController.getChannelGroups(null), updatedGroups, removedGroupIds);
-        channelController.updateChannelGroups(
-            completeGroups, removedGroupIds, request.isOverwrite());
+      // The engine treats the passed set as the COMPLETE set of groups and deletes any group
+      // not in it, so the changed groups must be merged with the unchanged existing ones.
+      ChannelController channelController =
+          ControllerFactory.getFactory().createChannelController();
+      Set<ChannelGroup> completeGroups =
+          mergeGroups(channelController.getChannelGroups(null), updatedGroups, removedGroupIds);
+      boolean accepted =
+          channelController.updateChannelGroups(
+              completeGroups, removedGroupIds, request.isOverwrite());
+      String refusal = REVISION_DIFFERS;
+      if (!accepted) {
+        result.addError("Channel groups: imported none, because " + refusal);
+      }
+      for (ChannelGroup group : updatedGroups) {
+        result.addRecord(
+            groupRecord(
+                Action.PROMOTE, group.getId(), group.getName(), commit, accepted ? null : refusal));
+      }
+      for (String groupId : removedGroupIds) {
+        result.addRecord(
+            groupRecord(Action.REMOVE, groupId, groupId, commit, accepted ? null : refusal));
       }
     } catch (Exception e) {
       logger.error("Failed to import channel groups during promotion", e);
       result.addError("Channel groups: " + e.getMessage());
     }
+  }
+
+  private static SyncRecord groupRecord(
+      Action action, String id, String name, String commit, String failure) {
+    return failure == null
+        ? SyncRecord.success(ArtifactType.CHANNEL_GROUP, action, id, name, commit)
+        : SyncRecord.failure(ArtifactType.CHANNEL_GROUP, action, id, name, failure);
   }
 
   /**
@@ -670,7 +901,7 @@ class PromotionService {
       }
     } catch (Exception e) {
       logger.error("Failed to merge config map template during promotion", e);
-      result.addWarning("Config map merge skipped: " + e.getMessage());
+      result.addError("Configuration map: " + e.getMessage());
     }
   }
 

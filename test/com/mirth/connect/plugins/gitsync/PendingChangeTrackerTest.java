@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -378,19 +379,56 @@ class PendingChangeTrackerTest {
         }
 
         @Test
-        void aReRecordedChangeOfTheSameActionIsConsumedBySnapshotClear() throws Exception {
-            // Same artefact saved again mid-commit: last-save-wins semantics
-            // mean the snapshot's MODIFY and the late MODIFY are the same
-            // logical entry, so the clear consumes it. The newer file content
-            // was already flushed by the in-flight commit's file callback or
-            // will be re-saved by the user; either way no stale entry remains.
+        void aLaterSaveOfACommittedArtefactStaysPending() throws Exception {
+            // Same artefact saved again mid-commit. The commit holds the first version, so the
+            // second one still has to be committed.
             tracker.recordModify("alice", modifyChannel("ch-1", "v1", 1));
             List<PendingChange> snapshot = List.copyOf(tracker.getPending("alice").getChanges());
-            tracker.recordModify("alice", modifyChannel("ch-1", "v2", 2));
+            tracker.recordModify("alice", modifyChannel("ch-1", "v2", 2), userDir -> {
+                Path dir = userDir.resolve("channels/ch-1");
+                Files.createDirectories(dir);
+                Files.writeString(dir.resolve("channel.xml"), "<v2/>");
+            });
 
             tracker.clearPending("alice", snapshot);
 
-            assertTrue(tracker.getPending("alice").isEmpty());
+            PendingChangeList remaining = tracker.getPending("alice");
+            assertEquals(1, remaining.size());
+            assertEquals(2, remaining.getChanges().get(0).getRevision());
+            assertTrue(Files.exists(
+                    repoRoot.resolve(".gitsync-pending/alice/channels/ch-1/channel.xml")));
+        }
+
+        @Test
+        void aFailedSaveKeepsTheEarlierPendingCopyWhole() throws Exception {
+            Path copy = repoRoot.resolve(".gitsync-pending/alice/channels/ch-1/channel.xml");
+            tracker.recordModify("alice", modifyChannel("ch-1", "v1", 1), userDir -> {
+                Files.createDirectories(userDir.resolve("channels/ch-1"));
+                Files.writeString(userDir.resolve("channels/ch-1/channel.xml"), "<v1/>");
+            });
+
+            assertThrows(java.io.IOException.class, () -> tracker.recordModify(
+                    "alice", modifyChannel("ch-1", "v2", 2), userDir -> {
+                        Files.createDirectories(userDir.resolve("channels/ch-1"));
+                        Files.writeString(userDir.resolve("channels/ch-1/channel.xml"), "<v");
+                        throw new java.io.IOException("disk full");
+                    }));
+
+            assertEquals("<v1/>", Files.readString(copy));
+            assertEquals(1, tracker.getPending("alice").getChanges().get(0).getRevision());
+        }
+
+        @Test
+        void aLaterSaveWithTheSameRevisionStaysPending() throws Exception {
+            PendingChange first = modifyChannel("ch-1", "v1", 1);
+            first.setRecordedAt(java.time.Instant.parse("2026-01-01T00:00:00Z"));
+            tracker.recordModify("alice", first);
+            List<PendingChange> snapshot = List.copyOf(tracker.getPending("alice").getChanges());
+            tracker.recordModify("alice", modifyChannel("ch-1", "v2", 1));
+
+            tracker.clearPending("alice", snapshot);
+
+            assertEquals(1, tracker.getPending("alice").size());
         }
     }
 

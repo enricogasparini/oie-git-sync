@@ -35,7 +35,6 @@ import com.mirth.connect.server.controllers.ChannelController;
 import com.mirth.connect.server.controllers.CodeTemplateController;
 import com.mirth.connect.server.controllers.ConfigurationController;
 import com.mirth.connect.server.controllers.ControllerFactory;
-import com.mirth.connect.server.controllers.ScriptController;
 import com.mirth.connect.server.controllers.UserController;
 import com.mirth.connect.util.ConfigurationProperty;
 import java.io.IOException;
@@ -43,13 +42,13 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.StandardCopyOption;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
@@ -99,9 +98,16 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     return instance;
   }
 
+  /** Returns true if an API key is stored for the promotion endpoint, readable or not. */
+  public boolean isApiKeyConfigured() {
+    return currentProperties != null
+        && !currentProperties.getProperty(GitSyncProperties.API_KEY, "").isEmpty();
+  }
+
   /**
-   * Returns the decrypted API key for the promotion endpoint, or empty string if not configured.
-   * Called by {@link GitSyncServlet} to validate the X-GitSync-API-Key header.
+   * Returns the decrypted API key for the promotion endpoint, or empty string if not configured or
+   * not decryptable. Called by {@link GitSyncServlet} to validate the X-GitSync-API-Key header,
+   * after {@link #isApiKeyConfigured()} has told those two cases apart.
    */
   public String getApiKey() {
     if (currentProperties == null) {
@@ -402,8 +408,20 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       return;
     }
 
-    String username = resolveUsername(context);
+    recordLibrary(library, null, resolveUsername(context));
+  }
+
+  /**
+   * Records a library as a pending change, with the templates as the engine holds them. The object
+   * that the hook receives lists only template IDs. If the templates cannot be loaded, the earlier
+   * pending copy stays as it is.
+   *
+   * @param saved the template whose save calls this, or null
+   */
+  private void recordLibrary(CodeTemplateLibrary library, CodeTemplate saved, String username) {
     try {
+      // Load before taking the tracker lock, so the engine is never called while holding it.
+      CodeTemplateLibrary loaded = CodeTemplateContent.load(library, saved);
       PendingChange change =
           new PendingChange(
               PendingChange.Type.CODE_TEMPLATE_LIBRARY,
@@ -414,7 +432,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       pendingTracker.recordModify(
           username,
           change,
-          userDir -> new ArtifactSerializer(userDir).serializeCodeTemplateLibrary(library));
+          userDir -> new ArtifactSerializer(userDir).serializePendingLibrary(loaded));
 
       logger.info(
           "Pending change recorded: code template library '{}' modified by {}",
@@ -462,8 +480,37 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
 
   @Override
   public void save(CodeTemplate codeTemplate, ServerEventContext context) {
-    // Individual code templates are saved as part of their library.
-    // The library save hook handles serialisation of all templates.
+    if (!enabled || !syncCodeTemplates || SyncGuard.isSuppressed() || !isContributor()) {
+      return;
+    }
+
+    // Git holds a template as part of its library. The engine saves templates after their library,
+    // and does not call the library hook at all if only the code changed.
+    String username = resolveUsername(context);
+    try {
+      CodeTemplateController controller =
+          ControllerFactory.getFactory().createCodeTemplateController();
+      for (CodeTemplateLibrary summary : controller.getLibraries(null, false)) {
+        // getLibraries leaves out templates that the engine has yet to save or could not read.
+        CodeTemplateLibrary library = controller.getLibraryById(summary.getId());
+        if (library != null
+            && CodeTemplateContent.listedIds(library).contains(codeTemplate.getId())) {
+          recordLibrary(library, codeTemplate, username);
+        }
+      }
+    } catch (Exception e) {
+      logger.error(
+          "Failed to track pending change for code template '{}' ({})",
+          codeTemplate.getName(),
+          codeTemplate.getId(),
+          e);
+      recordFailure(
+          ArtifactType.CODE_TEMPLATE_LIBRARY,
+          Action.SAVE,
+          codeTemplate.getId(),
+          codeTemplate.getName(),
+          e);
+    }
   }
 
   @Override
@@ -528,128 +575,122 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
 
           clearSyncDirectories(workingTreeRoot);
 
-          // Channels
           if (syncChannels) {
             ChannelController channelController =
                 ControllerFactory.getFactory().createChannelController();
-            List<Channel> channels = channelController.getChannels(null);
-            for (Channel channel : channels) {
-              if (isIgnored(channel.getId())) continue;
-              try {
-                wtSerializer.serializeChannel(channel);
-                syncRecords.add(
-                    SyncRecord.success(
+            export(
+                syncRecords,
+                ArtifactType.CHANNEL,
+                "channels",
+                "all channels",
+                () -> {
+                  for (Channel channel : channelController.getChannels(null)) {
+                    if (isIgnored(channel.getId())) continue;
+                    export(
+                        syncRecords,
                         ArtifactType.CHANNEL,
-                        Action.SYNC,
                         channel.getId(),
                         channel.getName(),
-                        null));
-                totalCount[0]++;
-              } catch (Exception e) {
-                logger.error(
-                    "Failed to serialise channel '{}' during full sync", channel.getName(), e);
-                syncRecords.add(
-                    SyncRecord.failure(
-                        ArtifactType.CHANNEL,
-                        Action.SYNC,
-                        channel.getId(),
-                        channel.getName(),
-                        e.getMessage()));
-              }
-            }
+                        () -> {
+                          wtSerializer.serializeChannel(channel);
+                          return 1;
+                        });
+                  }
+                  return 0;
+                });
 
             if (syncChannelGroups) {
-              try {
-                List<ChannelGroup> groups = channelController.getChannelGroups(null);
-                if (groups != null && !groups.isEmpty()) {
-                  wtSerializer.serializeChannelGroups(groups);
-                  for (ChannelGroup group : groups) {
-                    syncRecords.add(
-                        SyncRecord.success(
-                            ArtifactType.CHANNEL_GROUP,
-                            Action.SYNC,
-                            group.getId(),
-                            group.getName(),
-                            null));
-                  }
-                  totalCount[0] += groups.size();
-                }
-              } catch (Exception e) {
-                logger.error("Failed to serialise channel groups during full sync", e);
-              }
+              export(
+                  syncRecords,
+                  ArtifactType.CHANNEL_GROUP,
+                  "channel-groups",
+                  "all channel groups",
+                  () -> {
+                    List<ChannelGroup> groups = channelController.getChannelGroups(null);
+                    for (ChannelGroup group : groups != null ? groups : List.<ChannelGroup>of()) {
+                      export(
+                          syncRecords,
+                          ArtifactType.CHANNEL_GROUP,
+                          group.getId(),
+                          group.getName(),
+                          () -> {
+                            wtSerializer.serializeChannelGroups(List.of(group));
+                            return 1;
+                          });
+                    }
+                    return 0;
+                  });
             }
           }
 
           if (syncCodeTemplates) {
-            try {
-              CodeTemplateController codeTemplateController =
-                  ControllerFactory.getFactory().createCodeTemplateController();
-              List<CodeTemplateLibrary> libraries = codeTemplateController.getLibraries(null, true);
-              for (CodeTemplateLibrary library : libraries) {
-                try {
-                  wtSerializer.serializeCodeTemplateLibrary(library);
-                  syncRecords.add(
-                      SyncRecord.success(
-                          ArtifactType.CODE_TEMPLATE_LIBRARY,
-                          Action.SYNC,
-                          library.getId(),
-                          library.getName(),
-                          null));
-                  totalCount[0]++;
-                } catch (Exception e) {
-                  logger.error(
-                      "Failed to serialise code template library '{}' during full sync",
-                      library.getName(),
-                      e);
-                  syncRecords.add(
-                      SyncRecord.failure(
-                          ArtifactType.CODE_TEMPLATE_LIBRARY,
-                          Action.SYNC,
-                          library.getId(),
-                          library.getName(),
-                          e.getMessage()));
-                }
-              }
-            } catch (Exception e) {
-              logger.error("Failed to retrieve code template libraries during full sync", e);
-            }
+            CodeTemplateController codeTemplateController =
+                ControllerFactory.getFactory().createCodeTemplateController();
+            export(
+                syncRecords,
+                ArtifactType.CODE_TEMPLATE_LIBRARY,
+                "code-templates",
+                "all code template libraries",
+                () -> {
+                  for (CodeTemplateLibrary summary :
+                      codeTemplateController.getLibraries(null, false)) {
+                    export(
+                        syncRecords,
+                        ArtifactType.CODE_TEMPLATE_LIBRARY,
+                        summary.getId(),
+                        summary.getName(),
+                        () -> {
+                          // getLibraries leaves out a template that the engine cannot read, and
+                          // Git would then lose it. This library still lists every template.
+                          CodeTemplateLibrary library =
+                              codeTemplateController.getLibraryById(summary.getId());
+                          if (library == null) {
+                            throw new IOException("The server could not load the library");
+                          }
+                          wtSerializer.serializeCodeTemplateLibrary(
+                              CodeTemplateContent.load(library, null));
+                          return 1;
+                        });
+                  }
+                  return 0;
+                });
           }
 
           if (syncGlobalScripts) {
-            try {
-              ScriptController scriptController =
-                  ControllerFactory.getFactory().createScriptController();
-              Map<String, String> scripts = scriptController.getGlobalScripts();
-              if (scripts != null && !scripts.isEmpty()) {
-                wtSerializer.serializeGlobalScripts(scripts);
-                syncRecords.add(
-                    SyncRecord.success(
-                        ArtifactType.GLOBAL_SCRIPT, Action.SYNC, "global", "Global Scripts", null));
-                totalCount[0] += scripts.size();
-              }
-            } catch (Exception e) {
-              logger.error("Failed to serialise global scripts during full sync", e);
-            }
+            export(
+                syncRecords,
+                ArtifactType.GLOBAL_SCRIPT,
+                "global",
+                "Global Scripts",
+                () -> {
+                  Map<String, String> scripts =
+                      ControllerFactory.getFactory().createScriptController().getGlobalScripts();
+                  if (scripts == null || scripts.isEmpty()) {
+                    return 0;
+                  }
+                  wtSerializer.serializeGlobalScripts(scripts);
+                  totalCount[0] += scripts.size() - 1;
+                  return 1;
+                });
           }
 
-          try {
-            ConfigurationController configController = ConfigurationController.getInstance();
-            Map<String, ConfigurationProperty> configProps =
-                configController.getConfigurationProperties();
-            if (configProps != null && !configProps.isEmpty()) {
-              wtSerializer.serializeConfigMapTemplate(configProps);
-              syncRecords.add(
-                  SyncRecord.success(
-                      ArtifactType.CONFIG_MAP,
-                      Action.SYNC,
-                      "config-map",
-                      "Configuration Map Template",
-                      null));
-              totalCount[0]++;
-            }
-          } catch (Exception e) {
-            logger.error("Failed to serialise config map template during full sync", e);
-          }
+          export(
+              syncRecords,
+              ArtifactType.CONFIG_MAP,
+              "config-map",
+              "Configuration Map Template",
+              () -> {
+                Map<String, ConfigurationProperty> configProps =
+                    ConfigurationController.getInstance().getConfigurationProperties();
+                if (configProps == null || configProps.isEmpty()) {
+                  return 0;
+                }
+                wtSerializer.serializeConfigMapTemplate(configProps);
+                return 1;
+              });
+
+          requireAllExported(syncRecords);
+          totalCount[0] += syncRecords.size();
         };
 
     // Stage everything under the synced directories
@@ -678,6 +719,52 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     }
 
     return getStatus();
+  }
+
+  /** Exports one artefact, or a group of artefacts that record themselves. */
+  @FunctionalInterface
+  private interface Export {
+    /** Returns 1 if this call exported an artefact of its own, or 0. */
+    int run() throws Exception;
+  }
+
+  /** Runs an export and records its result, so that one failure does not hide the next. */
+  private static void export(
+      List<SyncRecord> records, ArtifactType type, String id, String name, Export export) {
+    try {
+      if (export.run() > 0) {
+        records.add(SyncRecord.success(type, Action.SYNC, id, name, null));
+      }
+    } catch (Exception e) {
+      logger.error("Failed to export {} '{}' during full sync", type, name, e);
+      records.add(SyncRecord.failure(type, Action.SYNC, id, name, e.getMessage()));
+    }
+  }
+
+  /**
+   * Stops a snapshot if any export failed. The snapshot starts from empty folders, so a commit
+   * would delete from Git whatever is missing, and the next import would delete it from the target.
+   */
+  private void requireAllExported(List<SyncRecord> records) throws IOException {
+    List<String> failures = new ArrayList<>();
+    for (SyncRecord record : records) {
+      if (!record.isSuccess()) {
+        addLogRecord(record);
+        failures.add(
+            describe(record.getArtifactType(), record.getArtifactName())
+                + " ("
+                + record.getError()
+                + ")");
+      }
+    }
+    if (!failures.isEmpty()) {
+      String message =
+          "Snapshot stopped, and nothing was committed. Could not export "
+              + String.join("; ", failures);
+      status.recordFailure(message);
+      eventLogger.logSyncFailure("Snapshot", "sync", message);
+      throw new IOException(message);
+    }
   }
 
   public String testConnection() throws Exception {
@@ -736,7 +823,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
    *
    * @param username the user whose pending changes to commit
    * @param customMessage optional commit message (null/empty = auto-generate)
-   * @return the commit hash, or null if there was nothing to commit
+   * @return the hash of the commit made or pushed, or null if there was nothing to commit or push
    */
   public String commitPending(String username, String customMessage) throws Exception {
     if (!enabled) {
@@ -752,12 +839,13 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       return null;
     }
 
+    reloadPendingLibraries(username, pending);
+
     String driftPattern = currentProperties.getProperty(GitSyncProperties.DRIFT_BRANCH_PATTERN, "");
     String targetBranch =
         driftPattern.isBlank()
             ? resolveBranchPattern(username)
             : resolveDriftBranchPattern(username);
-    Path userDir = pendingTracker.getUserDir(username);
 
     // Gather paths to add/remove based on manifest
     List<String> pathsToAdd = new ArrayList<>();
@@ -791,6 +879,9 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
             ? customMessage
             : buildBatchCommitMessage(username, channelCount, libraryCount);
 
+    // Changes that another user took over during this commit
+    List<PendingChange> skipped = new ArrayList<>();
+
     // File operations callback: copy from user's pending dir into main working tree
     GitRepoManager.FileOperationCallback fileOps =
         (Path workingTreeRoot) -> {
@@ -806,15 +897,34 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
                 FileUtils.deleteRecursively(targetPath);
               }
             } else {
-              Path sourceSubPath =
-                  switch (change.getType()) {
-                    case CHANNEL -> Paths.get("channels", change.getId());
-                    case CODE_TEMPLATE_LIBRARY -> Paths.get("code-templates", change.getId());
-                  };
-              Path sourceDir = userDir.resolve(sourceSubPath);
-              Path targetDir = workingTreeRoot.resolve(sourceSubPath);
-              if (Files.exists(sourceDir)) {
-                copyRecursively(sourceDir, targetDir);
+              // Replaces the whole folder, so a template deleted from a library goes from Git too.
+              // commitToBranch stages the deletions.
+              if (!pendingTracker.copyPendingTo(
+                  username, change.getType(), change.getId(), workingTreeRoot)) {
+                if (pendingTracker.isPendingModify(username, change.getType(), change.getId())) {
+                  IOException refusal =
+                      new IOException(
+                          "Cannot commit "
+                              + describe(artifactType(change), change.getName())
+                              + ", because its pending copy is missing or incomplete. Nothing was"
+                              + " committed. Edit and save it again, or click Discard All, which"
+                              + " clears all your pending changes.");
+                  recordFailure(
+                      artifactType(change), Action.SAVE, change.getId(), change.getName(), refusal);
+                  throw refusal;
+                }
+                logger.info(
+                    "{} {} is no longer pending for this user, so the commit leaves it out",
+                    change.getType(),
+                    LogSanitiser.clean(change.getId()));
+                skipped.add(change);
+              } else if (change.getType() == PendingChange.Type.CODE_TEMPLATE_LIBRARY
+                  && !CodeTemplateContent.isComplete(
+                      workingTreeRoot.resolve("code-templates").resolve(change.getId()))) {
+                throw new IOException(
+                    "Code template library '"
+                        + change.getName()
+                        + "' was saved during the commit. Nothing was committed. Commit again.");
               }
             }
           }
@@ -830,14 +940,12 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     if (hash != null) {
       // Record individual sync records for each change
       for (PendingChange change : pending.getChanges()) {
-        ArtifactType artifactType =
-            switch (change.getType()) {
-              case CHANNEL -> ArtifactType.CHANNEL;
-              case CODE_TEMPLATE_LIBRARY -> ArtifactType.CODE_TEMPLATE_LIBRARY;
-            };
+        if (skipped.contains(change)) {
+          continue;
+        }
         Action syncAction =
             change.getAction() == PendingChange.Action.DELETE ? Action.REMOVE : Action.SAVE;
-        recordSuccess(artifactType, syncAction, change.getId(), change.getName(), hash);
+        recordSuccess(artifactType(change), syncAction, change.getId(), change.getName(), hash);
       }
 
       logger.info(
@@ -940,7 +1048,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
    * otherwise the snapshot branch resurrects them if merged. commitToBranch stages the resulting
    * deletions. Directories for disabled artefact types are left untouched.
    */
-  private void clearSyncDirectories(Path workingTreeRoot) {
+  private void clearSyncDirectories(Path workingTreeRoot) throws IOException {
     if (syncChannels) {
       clearSyncDirectory(workingTreeRoot, "channels");
     }
@@ -955,40 +1063,10 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     }
   }
 
-  /**
-   * Deletes one synced artefact directory. Failure is logged but not fatal — the snapshot then
-   * degrades to the previous additive behaviour.
-   */
-  private void clearSyncDirectory(Path workingTreeRoot, String dirName) {
-    try {
-      Path dir = workingTreeRoot.resolve(dirName);
-      if (Files.exists(dir)) {
-        FileUtils.deleteRecursively(dir);
-      }
-    } catch (IOException e) {
-      logger.warn("Failed to clear {} before full sync; stale artefacts may remain", dirName, e);
-    }
-  }
-
-  private void copyRecursively(Path source, Path target) throws IOException {
-    if (Files.isDirectory(source)) {
-      Files.createDirectories(target);
-      try (var stream = Files.list(source)) {
-        stream.forEach(
-            child -> {
-              try {
-                copyRecursively(child, target.resolve(child.getFileName()));
-              } catch (IOException e) {
-                throw new RuntimeException(e);
-              }
-            });
-      }
-    } else {
-      Path parent = target.getParent();
-      if (parent != null) {
-        Files.createDirectories(parent);
-      }
-      Files.copy(source, target, StandardCopyOption.REPLACE_EXISTING);
+  private void clearSyncDirectory(Path workingTreeRoot, String dirName) throws IOException {
+    Path dir = workingTreeRoot.resolve(dirName);
+    if (Files.exists(dir)) {
+      FileUtils.deleteRecursively(dir);
     }
   }
 
@@ -1193,6 +1271,71 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     addLogRecord(record);
     status.recordSuccess(hash);
     eventLogger.logSync(name, action.name(), hash);
+  }
+
+  private static ArtifactType artifactType(PendingChange change) {
+    return switch (change.getType()) {
+      case CHANNEL -> ArtifactType.CHANNEL;
+      case CODE_TEMPLATE_LIBRARY -> ArtifactType.CODE_TEMPLATE_LIBRARY;
+    };
+  }
+
+  private static String describe(ArtifactType type, String name) {
+    return type.name().toLowerCase(Locale.ROOT).replace('_', ' ') + " '" + name + "'";
+  }
+
+  /**
+   * Loads each pending library from the engine again. A pending copy can lack the code of a new
+   * template, or hold older code, because the engine calls the save hooks before it has saved
+   * everything. An older version of the plugin wrote copies with no code at all. Refuses the commit
+   * if the engine cannot give the full library, or gives an older one than was saved.
+   */
+  private void reloadPendingLibraries(String username, PendingChangeList pending) {
+    for (PendingChange change : pending.getChanges()) {
+      if (change.getType() != PendingChange.Type.CODE_TEMPLATE_LIBRARY
+          || change.getAction() == PendingChange.Action.DELETE) {
+        continue;
+      }
+      try {
+        ArtifactSerializer.requireSafeId(change.getId());
+        CodeTemplateLibrary library =
+            ControllerFactory.getFactory()
+                .createCodeTemplateController()
+                .getLibraryById(change.getId());
+        if (library == null) {
+          throw new IllegalStateException("This server no longer has the library");
+        }
+        if (CodeTemplateContent.isOlder(library.getRevision(), change.getRevision())) {
+          throw new IllegalStateException(
+              "This server returned an older version of the library than the one saved");
+        }
+        CodeTemplateLibrary loaded = CodeTemplateContent.load(library, null);
+        CodeTemplateContent.requireCurrent(
+            loaded, pendingTracker.getPendingTemplates(username, change.getId()));
+        pendingTracker.rewriteArtefact(
+            username,
+            change,
+            userDir -> new ArtifactSerializer(userDir).serializeCodeTemplateLibrary(loaded));
+      } catch (Exception e) {
+        IllegalStateException refusal =
+            new IllegalStateException(
+                "Cannot commit code template library '"
+                    + change.getName()
+                    + "', because the plugin could not load it in full: "
+                    + e.getMessage()
+                    + ". Nothing was committed. Check the server log first: if the server could not"
+                    + " read a template, saving the library again could drop it. Otherwise save the"
+                    + " library again and retry, or discard the pending changes.",
+                e);
+        recordFailure(
+            ArtifactType.CODE_TEMPLATE_LIBRARY,
+            Action.SAVE,
+            change.getId(),
+            change.getName(),
+            refusal);
+        throw refusal;
+      }
+    }
   }
 
   private void recordFailure(

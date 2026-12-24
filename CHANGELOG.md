@@ -1,22 +1,116 @@
+---
+type: reference
+audience: Anyone upgrading the plugin, checking what changed before they do
+---
+
 # Changelog
 
-All notable changes to this project will be documented in this file.
+This file records all changes of note to this project.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+It follows the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format,
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Security
+- The promotion endpoints now refuse requests if the server cannot decrypt the
+  configured API key.
+
+### Changed
+- A snapshot stops with an error that names each artefact it could not export,
+  and commits nothing. Before, it left the artefact out, so the next import
+  deleted it from the target.
+- A commit stops, and keeps the pending change, if the pending copy of a channel
+  is missing or incomplete. Before, the plugin cleared the change. Save the
+  channel again, or discard your pending changes.
+- An import with `overwrite` set to false now fails if the target has a different
+  revision of a changed library, template or channel group. Before, it reported
+  success without importing them.
+- A promotion request that leaves out `overwrite` now gets the documented default,
+  true. Before, the server read it as false.
+- An import stores a channel that is not valid on the target, usually because the
+  target lacks an extension, but gives a warning and does not deploy it. It
+  refuses to replace a working copy with one.
+- An import fails if it cannot merge the configuration map. Before, it only gave
+  a warning.
+- The plugin refuses to commit to the base branch if push is off and the clone
+  has a remote, because it would lose the commit.
+- An import stops with an error if the configured base branch does not exist.
+
+### Fixed
+- **Committed code template libraries now include the code.** Before, a commit of
+  a library wrote only the ID of each template, without its name or code.
+  Importing such a file removed the code from the target server. Snapshots were
+  not affected. If anyone has committed a library with an earlier version, take
+  a full snapshot after you upgrade, on the server that holds the correct code,
+  and merge it into the base branch. The [upgrade guide](docs/upgrading.md) says
+  how to check your files and repair them.
+- An edit to the code of a template now becomes a pending change of its library.
+  Before, the plugin missed it unless the library changed too.
+- If the plugin cannot load the code of a template, it reports the failure and
+  keeps the earlier pending copy. It refuses to commit a library with code
+  missing, and first reloads any pending copy that an earlier version left
+  without code.
+- Before a commit, the plugin loads every pending library from the engine again,
+  and stops if the engine returns an older version than the one saved. This can
+  happen with a read-only database replica that lags behind.
+- An import no longer deletes a template that moved to another library.
+- A snapshot now keeps the whole of a channel whose extension the server lacks.
+  Before, it wrote the channel without its scripts and connector settings, and
+  the next import could overwrite a good copy.
+- An import ignores a template file that the library does not list. Version 1.0.1
+  left such files behind when someone moved or deleted a template.
+- An import no longer records a deployed channel as removed. The engine keeps such
+  a channel, so the import gives a warning that names it.
+- An import that the engine refuses, in full or in part, now fails, so the next
+  import tries it again. Before, the plugin reported success and skipped the
+  change from then on.
+- If the plugin cannot read a library or channel group in Git, it imports and
+  removes none of that type. If it cannot read a channel, it removes no channels.
+  A folder with a file missing no longer counts as deleted.
+- An import no longer drops a template from its library if the target cannot read
+  that template.
+- The import preview in the console now shows errors and warnings.
+- An import skips a template file that has no code, shows a warning, and leaves
+  the template on the target as it is.
+- If a push fails, or the remote rejects it, the plugin now reports the failure,
+  undoes its local commit and keeps the pending changes. The next attempt
+  commits them again on top of the latest remote branch.
+- Commits made with push turned off now stay on their local branch, and go to
+  the remote with the next commit to that branch after push is on. If the remote
+  branch has changed in the meantime, the plugin stops and explains how to
+  recover. It never merges.
+- If someone rewrites, recreates or deletes a branch on the remote, the plugin
+  no longer publishes the commits that they removed.
+- A branch that gets no commit, because the push failed or nothing changed, no
+  longer stays behind. It could publish old history from the base branch or from
+  a remote that you have since replaced.
+- Committing a code template library or channel now replaces its whole folder in
+  Git, so a template deleted from the library goes from Git too.
+- In a clone with no remote, an import pinned to an older commit no longer drops
+  later commits from the base branch.
+- If the plugin stops while changing the remote URL, it finishes the change at
+  the next start.
+- An import after a failed push no longer moves the feature branch.
+- A channel or library saved again during a commit stays pending.
+- A new clone now uses the configured `remoteName`. Before, the first commits
+  with a name other than `origin` did not reach the remote.
+- A `pushRetryCount` of 0 now means one attempt, not an error.
+- A damaged local branch now gives an error that names the branch, says how to
+  recover, and warns that commits made with push off may exist only there.
 
 ## [1.0.1] - 2026-06-12
 
 ### Security
-- **Log injection hardening (CodeQL).** REST-supplied values (usernames,
-  branch names, commit messages, author identity) are passed through a new
-  `LogSanitiser.clean()` helper that strips line terminators before being
-  interpolated into log messages, so a crafted value cannot forge extra log
+- **Log injection hardening (CodeQL).** A new `LogSanitiser.clean()` helper
+  processes REST-supplied values (usernames, branch names, commit messages,
+  author identity). It strips line terminators before the plugin
+  puts a value into a log message, so a crafted value cannot forge extra log
   lines.
 
 ### Fixed
 - Malformed numeric plugin properties (`pushRetryCount`, `pushRetryDelayMs`)
-  no longer throw `NumberFormatException` during configuration updates — they
+  no longer throw `NumberFormatException` during configuration updates. They
   fall back to the documented defaults with a warning.
 - Added missing `@Override` annotations on the settings panel's `SwingWorker`
   implementations and removed an unused `runImport` parameter (CodeQL notes).
@@ -26,7 +120,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Initial public release.
 
 ### Added
-- Server extension skeleton implementing `ServicePlugin`, `ChannelPlugin`, and
+- Server extension skeleton with implementations of `ServicePlugin`, `ChannelPlugin`, and
   `CodeTemplateServerPlugin`.
 - **Direction A (OIE → Git), batch commit flow.**
   - `PendingChangeTracker` records per-user pending changes to
@@ -56,17 +150,17 @@ Initial public release.
     - Global scripts via `ScriptController.setGlobalScripts` (a script file
       deleted in Git blanks the corresponding script on the target).
     - Configuration map via merge: new keys added with empty values and the
-      template's comments; existing values never overwritten.
+      template's comments, and existing values never overwritten.
   - Pinned promotion: `commitHash` in the request resets the working tree to
     that commit so the imported content matches the pin exactly; an
-    unresolvable pin fails loudly.
+    unresolvable pin stops the promotion with an error.
   - The fetch/detect/apply phases run under the repository lock so a
     concurrent "Commit to Git" cannot leak feature-branch content into a
     promotion.
   - `lastPromotedCommit` only advances when every artefact imported cleanly,
-    so failed artefacts are retried on the next promotion.
-  - With `overwrite=false`, channels skipped because they are locally
-    modified on the target are reported as errors and excluded from deploy.
+    so the next promotion retries failed artefacts.
+  - With `overwrite=false`, the result reports channels skipped because of
+    local modifications on the target as errors, and leaves them out of deploy.
   - Preview-then-apply UX in the admin console with a "Deploy after import"
     checkbox.
   - `SyncGuard` thread-local suppression prevents circular commits during
@@ -118,67 +212,67 @@ Initial public release.
 ### Fixed
 - **Pre-release review fixes (Direction B / promotion):**
   - Promoting a subset of channel groups or code template libraries no
-    longer deletes the unchanged ones on the target — the engine's update
-    methods treat the passed collection as the complete set, so the changed
-    artefacts are now merged with the existing ones first.
-  - Code template bodies are now actually imported: they are passed in the
+    longer deletes the unchanged ones on the target: the engine's update
+    methods treat the passed collection as the complete set, so the plugin now
+    merges the changed artefacts with the existing ones first.
+  - Promotion now actually imports code template bodies: it passes them in the
     `updatedCodeTemplates` parameter, which is the only place the engine
-    persists template content from. Templates deleted in Git are removed on
-    the target.
+    persists template content from. Promotion removes templates deleted in Git
+    on the target.
   - Promotion no longer re-enables disabled channels, resets pruning
-    settings, or strips channel tags — the target's existing metadata is
-    carried onto the imported channel before `updateChannel`.
-  - `lastPromotedCommit` is only persisted when the promotion succeeded in
-    full; previously a partial failure advanced it and the failed artefacts
-    were silently never retried.
+    settings, or strips channel tags. It copies the target's existing metadata
+    onto the imported channel before `updateChannel`.
+  - The plugin persists `lastPromotedCommit` only when the promotion succeeded
+    in full. Previously a partial failure advanced it, and no later promotion
+    retried the failed artefacts or said so.
   - Promotion reads the working tree under the repository lock, closing a
     race where an in-flight "Commit to Git" could check out a feature branch
-    mid-promotion and unreviewed content would be imported.
-  - A `PromotionRequest.commitHash` pin now imports that commit's file
-    content (previously the diff was pinned but the content was read from
-    HEAD).
-  - `updateChannel`'s return value is checked: skipped channels
-    (`overwrite=false` against a locally modified target) are recorded as
-    errors and excluded from deployment instead of being reported as
-    promoted and redeployed with the old configuration.
+    mid-promotion and import unreviewed content.
+  - A `PromotionRequest.commitHash` pin now imports the file content of
+    that commit (previously the pin applied to the diff, but the content came
+    from HEAD).
+  - Promotion checks the return value of `updateChannel`. It records skipped
+    channels (`overwrite=false` against a locally modified target) as errors
+    and leaves them out of deployment. Previously it reported them as promoted
+    and redeployed them with the old configuration.
 - **Pre-release review fixes (Direction A / commit flow):**
   - A channel save landing while "Commit to Git" is in flight is no longer
     silently wiped: the post-commit clear removes only the snapshot of
-    changes that was actually committed.
+    changes in the commit.
   - A failed commit (push exhaustion, I/O error mid-flight) no longer
-    wedges every subsequent commit — the base-branch checkout discards the
+    wedges every subsequent commit, because the base-branch checkout discards the
     stranded dirty working tree first.
   - Channel/library deletions are always recorded as pending DELETEs;
     checking the base-branch working tree missed artefacts committed to a
     not-yet-merged feature branch, and Git resurrected them after merge.
-  - "Snapshot to Git" now mirrors deletions: each synced directory is
-    cleared and re-serialised, and the resulting deletions are staged
-    (JGit's `AddCommand` does not stage deletions on its own).
+  - "Snapshot to Git" now mirrors deletions: it clears and
+    re-serialises each synced directory, and stages the resulting deletions
+    (the JGit `AddCommand` does not stage deletions on its own).
 - **`SyncGuard.runSuppressed` no longer drops outer suppression on
   nested unwind.** A nested call previously cleared the thread-local
-  on exit even when the outer scope had been suppressed, briefly
+  on exit even when suppression applied to the outer scope, briefly
   re-enabling Direction A commits inside Direction B promotion. Both
   paths run on the same Jetty thread so the bug was real but quiet;
   surfaced by the unit tests, fixed in the same commit.
 
 ### Security
-- **Credentials encrypted at rest.** The Git credential password/token is
-  encrypted via OIE's `Encryptor` before being persisted to plugin
+- **Credentials encrypted at rest.** The plugin encrypts the Git credential
+  password/token via OIE's `Encryptor` before persisting it to plugin
   properties. Save is idempotent: re-saving the form without editing the
   password field does not touch the stored value.
 - **No credential round-trip to the client.** The admin console's password
   field is never populated from stored properties; a tooltip explains that
   leaving the field blank preserves the existing value.
-- **Remote URL sanitisation.** HTTPS URLs with embedded userinfo (`user:token@`)
-  are stripped of credentials before being written to log messages.
-- **Path traversal hardening.** Usernames consisting only of dots (`.`,
-  `..`) are neutralised before being used as pending-directory names (a
+- **Remote URL sanitisation.** The plugin strips credentials from HTTPS URLs with
+  embedded userinfo (`user:token@`) before writing them to log messages.
+- **Path traversal hardening.** The plugin neutralises usernames consisting only of
+  dots (`.`, `..`) before using them as pending-directory names (a
   username of `..` previously made `POST /pending/discard` resolve to the
-  repo root and recursively delete the local clone), and the resolved
-  directory is verified to sit inside `.gitsync-pending/`. Artefact IDs are
+  repo root and recursively delete the local clone), and verifies
+  that the resolved directory sits inside `.gitsync-pending/`. Artefact IDs are
   validated against path separators and dot-only segments at every site
-  where they become directory names — save hooks, pending-change commits,
-  and promotion change detection.
+  where they become directory names (save hooks, pending-change commits,
+  and promotion change detection).
 - **Constant-time API key comparison.** The `X-GitSync-API-Key` check uses
   `MessageDigest.isEqual` so response timing cannot leak how much of a
   guessed key matched.

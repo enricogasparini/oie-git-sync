@@ -1,0 +1,195 @@
+---
+type: reference
+audience: OIE administrators and pipeline engineers, looking up a setting, role, permission, endpoint or file layout
+---
+
+# Git Sync reference
+
+This page lists the facts about the plugin for the Open Integration Engine (OIE). For steps, see [Use Git Sync](using-git-sync.md) and [Promote from a pipeline](promotion.md). For errors, see [Troubleshooting](troubleshooting.md).
+
+## Settings in the panel
+
+| Setting | Property | Default |
+|---|---|---|
+| Enable Git Sync | `enabled` | `false` |
+| Node Role | `nodeRole` | `BOTH` |
+| Environment Name | `environmentName` | `dev` |
+| Local Repo Path | `repoPath` | `appdata/git-sync-repo` |
+| Remote URL | `remoteUrl` | Blank, which keeps the repository local. A new local repository needs a first commit before the plugin can commit to it |
+| Base Branch | `branch` | `main` |
+| Push to remote after each commit | `pushEnabled` | `true` |
+| Authentication Type | `credentialType` | `NONE` |
+| Username | `credentialUsername` | Blank |
+| Password / Token | `credentialPassword` | Blank. On save, blank keeps the stored value |
+| Commit Author Name | `commitAuthorName` | `OIE Git Sync` |
+| Commit Author Email | `commitAuthorEmail` | `gitsync@oie.local` |
+| Branch Pattern | `commitBranchPattern` | `gitsync/{username}/{date}` |
+| Channels | `syncChannels` | `true` |
+| Code Templates | `syncCodeTemplates` | `true` |
+| Global Scripts | `syncGlobalScripts` | `true` |
+| Channel Groups | `syncChannelGroups` | `true` |
+
+| Authentication type | Use it for |
+|---|---|
+| `NONE` | Public repositories, or no remote |
+| `HTTPS_TOKEN` | A personal access token. Needs a username, even if your provider ignores it |
+| `HTTPS_BASIC` | A username and password, for legacy servers only |
+| `SSH_KEY` | The default SSH key of the OIE service account. See [SSH limits](../SECURITY.md#known-limitations) |
+
+| Branch pattern token | Becomes |
+|---|---|
+| `{username}` | OIE username in lower case, with anything except `a-z`, `0-9` and `-` changed to `-` |
+| `{date}` | Today's date on the server, such as `2026-06-15` |
+| `{environment}` | Environment Name. Use it to [keep servers on separate branches](using-git-sync.md#share-a-branch-between-servers) |
+| `{branch}` | Base Branch |
+
+The last four settings (Channels, Code Templates, Global Scripts and Channel Groups) control what this node exports. Imports ignore them. Channel Groups also needs Channels turned on, and a snapshot always includes the configuration map template.
+
+## Properties the panel does not show
+
+| Property | Default | Purpose |
+|---|---|---|
+| `apiKey` | Empty (off) | Shared secret for the promotion endpoints, encrypted at rest. If the plugin cannot decrypt it, promotions and previews get a 403 until you set it again |
+| `driftBranchPattern` | Empty (off) | Branch for [manual edits on production](using-git-sync.md#track-manual-edits-on-production). Takes the same tokens |
+| `remoteName` | `origin` | Name of the Git remote |
+| `pushRetryCount` | `3` | Number of push attempts. The plugin always makes at least one. If all fail, it undoes the commit |
+| `pushRetryDelayMs` | `2000` | Wait before the second attempt. It doubles each time, up to 30 seconds |
+| `lastPromotedCommit` | None | The plugin sets this after each clean promotion |
+
+**Saving the settings panel clears every property in this table.** That turns off the API key check and drift tracking, and makes the next import cover everything on the base branch. That import removes no channels, libraries or groups, so one deleted in Git since the last promotion stays on the target. Set the properties again after you save the panel.
+
+Set them through the standard OIE extension properties API:
+
+- `GET /api/extensions/Git%20Sync/properties`
+- `PUT /api/extensions/Git%20Sync/properties`
+
+**Each `PUT` replaces the whole set.** A property you leave out returns to its default, even with `mergeProperties=true`. The one exception is the stored credential, which the plugin keeps. Read the current properties, change what you need and send them all back.
+
+## Node roles
+
+| Role | Tracks edits | Tasks in the panel |
+|---|---|---|
+| `CONTRIBUTOR` | Yes | Commit to Git, Snapshot to Git |
+| `RECEIVER` | No | Import from Git, Restore from Main |
+| `BOTH` | Yes | All four. Suitable for a single instance or recovery |
+
+Test Connection and Reset Local Repo appear for every role. The role changes only the panel and the tracking, so the REST endpoints work on any node.
+
+## Permissions
+
+| Permission | Covers |
+|---|---|
+| View Status | Reading the status, log, pending changes and plugin properties |
+| Manage Settings | Changing plugin properties, committing, discarding, taking snapshots, testing the connection and resetting the clone |
+| Promote | Promoting and previewing |
+
+Assign pipeline service accounts the Promote permission only.
+
+**These permissions need an OIE extension that adds role-based access control (RBAC).** Without one, the engine lets every logged-in user call every endpoint. The plugin registers View Status and Manage Settings with the engine but not Promote, so check how your RBAC extension treats it.
+
+## Endpoints
+
+Every endpoint is under `/api/extensions/gitsync/` and needs an OIE login.
+
+| Method | Path | Permission | Description |
+|---|---|---|---|
+| GET | `/status` | View Status | Node role, pending count across all users, last commit, error count and recent records |
+| GET | `/pending?username=X` | View Status | Pending changes for one user (current user if omitted) |
+| POST | `/pending/commit?username=X&message=Y` | Manage Settings | Commits the user's pending changes to their feature branch |
+| POST | `/pending/discard?username=X` | Manage Settings | Discards the user's pending changes |
+| POST | `/_sync` | Manage Settings | Snapshot: exports every artefact to a `gitsync/fullsync/{date}` branch, or commits nothing if one fails |
+| GET | `/log?limit=50` | View Status | Recent sync log entries. The plugin keeps the last 500 until OIE restarts |
+| POST | `/_testConnection` | Manage Settings | Tests the connection to the remote |
+| POST | `/_resetLocalRepo` | Manage Settings | Deletes the local clone and every pending change, then clones again |
+| POST | `/promote` | Promote | Imports every artefact type from Git |
+| POST | `/promote/preview` | Promote | Shows what would change without applying it |
+
+## Promotion request
+
+| Field | Type | Default | Description |
+|---|---|---|---|
+| `commitHash` | string | Tip of the base branch | Commit to promote from. The plugin resets the working tree to it, so the imported content matches the commit exactly. The request fails if the commit does not exist |
+| `deploy` | boolean | `false` | Deploys the channels that imported, even if the result has errors for other artefacts. Leaves out any channel that is not valid on the target |
+| `overwrite` | boolean | `true` | Replaces what the target holds. A request that leaves the field out gets the default. `false` does not protect channels, so an import still overwrites edits made there. If a changed library, code template or channel group has different content and a different revision number on the target, `false` makes the import fail and import none of that type |
+| `channelIds` | set | None | Channels to promote. None means all changed channels. It filters channels only, so changed libraries, groups, global scripts and the configuration map still import in full |
+| `dryRun` | boolean | `false` | Previews without applying |
+| `fresh` | boolean | `false` | Recovery mode: ignores `lastPromotedCommit` and imports everything in the commit. **Restore from Main** uses it |
+
+`lastPromotedCommit` moves on only when the result has no errors. It also moves on after a clean promotion that used `channelIds`, so the next promotion does not pick up the channels that the filter left out.
+
+## Promotion response
+
+```xml
+<promotionResult>
+  <success>true</success>
+  <commitHash>abc123...</commitHash>
+  <channelsImported>2</channelsImported>
+  <channelsDeployed>2</channelsDeployed>
+  <records>
+    <syncRecord>
+      <artifactName>ADT Inbound</artifactName>
+      <action>PROMOTE</action>
+      <success>true</success>
+    </syncRecord>
+  </records>
+  <errors/>
+  <warnings/>
+</promotionResult>
+```
+
+The example leaves out some fields. Each record also has the artefact ID and type, commit hash, message, time and any error.
+
+## How each artefact type imports
+
+| Artefact | Engine call | What happens on the target |
+|---|---|---|
+| Channels | `ChannelController.updateChannel` | Keeps the target's metadata (enabled state and pruning settings) and tags, so promoting does not re-enable a channel that someone disabled there. Stores a channel that is not valid on the target, usually because the target lacks an extension, and adds a warning. Reports an error instead if the target already has a working copy |
+| Code template libraries | `CodeTemplateController.updateLibrariesAndTemplates` | Merges with the target's unchanged libraries, so a partial promotion never deletes them. Removes a template that a changed library no longer has in Git, unless it moved to another library. Reports an error if `library.xml` lists a template that has no file, and ignores a file that it does not list. Skips a template file without code, adds a warning and keeps any copy on the target |
+| Channel groups | `ChannelController.updateChannelGroups` | Merges with the target's unchanged groups |
+| Global scripts | `ScriptController.setGlobalScripts` | Replaces all four if any changed. A script file missing from Git blanks that script |
+| Configuration map | `ConfigurationController.setConfigurationProperties` | Adds new keys with empty values and the template's comments. Never overwrites an existing value |
+
+An incremental import removes a channel, library or group that Git no longer has. An import with no `lastPromotedCommit`, or with `fresh`, removes none of them.
+
+The import does not remove a deployed channel. It adds a warning that names it, and later imports do not try again.
+
+The import also removes nothing of a type if it cannot read a changed artefact of that type from Git. For libraries and groups, it then imports none of that type either.
+
+The configuration map imports only when something else changed too. If its merge fails, the promotion fails.
+
+## Git repository layout
+
+The plugin creates this structure in the configured Git repository:
+
+```
+channels/
+  {channel-id}/
+    channel.xml              # Full channel XML (without environment-specific exportData)
+    channel-metadata.json    # Human-readable: id, name, revision, description
+
+code-templates/
+  {library-id}/
+    library.xml              # Library metadata (channel ID refs, no template bodies)
+    {template-id}.xml        # Whole code template, with its name and code
+
+global-scripts/
+  deploy.js                  # Global deploy script
+  undeploy.js                # Global undeploy script
+  preprocessor.js            # Global preprocessor script
+  postprocessor.js           # Global postprocessor script
+
+channel-groups/
+  {group-id}.xml             # Channel group (with channel ID refs only)
+
+config-map/
+  config-map-template.json   # Keys and comments only (values deliberately excluded)
+```
+
+The local clone also has a `.gitsync-pending/` directory, which holds each user's pending changes until they commit.
+
+| Design choice | Reason |
+|---|---|
+| Channel ID as folder name | IDs are UUIDs that never change, so renaming a channel causes no rename noise in Git. `channel-metadata.json` gives the readable name |
+| One file for each code template | Reviewers see which template changed |
+| Global scripts as `.js` files | Git sites highlight the syntax, and CI pipelines can lint them |
+| No configuration map values | The configuration map typically contains connection strings and credentials. You set the values in each environment |

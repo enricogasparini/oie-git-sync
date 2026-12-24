@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -22,15 +23,26 @@ import com.mirth.connect.model.Channel;
 import com.mirth.connect.model.Connector;
 import com.mirth.connect.model.ExtensionPermission;
 import com.mirth.connect.model.ServerEventContext;
+import com.mirth.connect.model.codetemplates.BasicCodeTemplateProperties;
+import com.mirth.connect.model.codetemplates.CodeTemplate;
+import com.mirth.connect.model.codetemplates.CodeTemplateLibrary;
+import com.mirth.connect.model.codetemplates.CodeTemplateLibrarySaveResult;
+import com.mirth.connect.model.codetemplates.CodeTemplateProperties.CodeTemplateType;
+import com.mirth.connect.model.converters.ObjectXMLSerializer;
 import com.mirth.connect.plugins.gitsync.model.GitSyncStatus;
+import com.mirth.connect.plugins.gitsync.model.PendingChange;
 import com.mirth.connect.plugins.gitsync.model.PendingChangeList;
+import com.mirth.connect.plugins.gitsync.model.PromotionRequest;
+import com.mirth.connect.server.controllers.CodeTemplateController;
 import com.mirth.connect.server.controllers.ConfigurationController;
+import com.mirth.connect.server.controllers.ControllerFactory;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Properties;
 
+import org.eclipse.jgit.api.Git;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
@@ -455,6 +467,214 @@ class GitSyncPluginTest {
                 assertTrue(plugin.getUsersWithPending().isEmpty());
             } finally {
                 plugin.stop();
+            }
+        }
+    }
+
+    @Nested
+    @DisplayName("commitPending()")
+    class CommitPending {
+
+        @TempDir
+        Path bareRepo;
+
+        @Test
+        void rejectedPushKeepsPendingChangesAndTheRetryDeliversThem() throws Exception {
+            startWithRemote();
+            saveChannel("channel.xml");
+
+            try (var factory = mockStatic(ControllerFactory.class,
+                            org.mockito.Mockito.RETURNS_DEEP_STUBS);
+                    Git bare = Git.open(bareRepo.toFile())) {
+                // A branch called "work" stops the remote from creating "work/alice".
+                bare.branchCreate().setName("work").call();
+                assertThrows(Exception.class, () -> plugin.commitPending("alice", "Edit"));
+                assertEquals(1, plugin.getPending("alice").size(),
+                        "A rejected push must keep the pending changes");
+
+                bare.branchDelete().setBranchNames("work").setForce(true).call();
+                String hash = plugin.commitPending("alice", "Edit");
+
+                assertEquals(hash,
+                        bare.getRepository().resolve("refs/heads/work/alice").getName());
+                assertTrue(plugin.getPending("alice").isEmpty());
+            }
+        }
+
+        @Test
+        void templateDeletedFromALibraryGoesFromGitAndFromThePromotionTarget(@TempDir Path target)
+                throws Exception {
+            startWithRemote();
+            try (var factory = mockStatic(ControllerFactory.class,
+                            org.mockito.Mockito.RETURNS_DEEP_STUBS);
+                    var xml = mockStatic(ObjectXMLSerializer.class)) {
+                ObjectXMLSerializer serializer = mock(ObjectXMLSerializer.class);
+                xml.when(ObjectXMLSerializer::getInstance).thenReturn(serializer);
+                when(serializer.serialize(any())).thenAnswer(call ->
+                        call.getArgument(0) instanceof CodeTemplate template
+                                ? template.getId()
+                                : ((CodeTemplateLibrary) call.getArgument(0)).getCodeTemplates()
+                                        .stream().map(CodeTemplate::getId)
+                                        .collect(java.util.stream.Collectors.joining(",")));
+                when(serializer.deserialize(anyString(), eq(CodeTemplate.class)))
+                        .thenAnswer(call -> template(call.<String>getArgument(0)));
+                when(serializer.deserialize(anyString(), eq(CodeTemplateLibrary.class)))
+                        .thenAnswer(call -> library(call.<String>getArgument(0).split(",")));
+
+                CodeTemplateController templates = mock(CodeTemplateController.class);
+                when(ControllerFactory.getFactory().createCodeTemplateController())
+                        .thenReturn(templates);
+                when(templates.getCodeTemplates(any()))
+                        .thenReturn(List.of(template("t1"), template("t2")));
+                when(templates.getLibraryById("lib-1")).thenReturn(library("t1", "t2"));
+                CodeTemplateLibrarySaveResult accepted = new CodeTemplateLibrarySaveResult();
+                accepted.setLibrariesSuccess(true);
+                when(templates.updateLibrariesAndTemplates(any(), any(), any(), any(), any(),
+                        org.mockito.ArgumentMatchers.anyBoolean())).thenReturn(accepted);
+
+                saveLibrary(library("t1", "t2"));
+                String first = plugin.commitPending("alice", "Two templates");
+                // Saved twice before the commit, so the pending copy must drop the template too.
+                saveLibrary(library("t1", "t2"));
+                saveLibrary(library("t1"));
+                when(templates.getLibraryById("lib-1")).thenReturn(library("t1"));
+                String second = plugin.commitPending("alice", "One template");
+
+                assertNotNull(inRemote(first, "code-templates/lib-1/t2.xml"));
+                assertNotNull(inRemote(second, "code-templates/lib-1/library.xml"));
+                assertNotNull(inRemote(second, "code-templates/lib-1/t1.xml"));
+                assertNull(inRemote(second, "code-templates/lib-1/t2.xml"));
+
+                when(templates.getLibraryById("lib-1")).thenReturn(library("t1", "t2"));
+                when(templates.getLibraries(any(), org.mockito.ArgumentMatchers.anyBoolean()))
+                        .thenReturn(List.of(library("t1", "t2")));
+                GitRepoManager receiver = new GitRepoManager(target);
+                receiver.setBranch("work/alice");
+                receiver.init(bareRepo.toUri().toString());
+                try {
+                    PromotionRequest request = new PromotionRequest();
+                    request.setDeploy(false);
+                    var result = new PromotionService(receiver, new ArtifactSerializer(target))
+                            .promote(request, first);
+                    assertTrue(result.isSuccess(), String.valueOf(result.getErrors()));
+                } finally {
+                    receiver.close();
+                }
+                org.mockito.Mockito.verify(templates).updateLibrariesAndTemplates(
+                        any(), any(), any(), eq(java.util.Set.of("t2")), any(),
+                        org.mockito.ArgumentMatchers.anyBoolean());
+            }
+        }
+
+        @Test
+        void channelFolderIsReplacedAsAWhole() throws Exception {
+            startWithRemote();
+            try (var factory = mockStatic(ControllerFactory.class,
+                    org.mockito.Mockito.RETURNS_DEEP_STUBS)) {
+                saveChannel("channel.xml", "old-extra.txt");
+                plugin.commitPending("alice", "Two files");
+                saveChannel("channel.xml");
+                Files.writeString(repoPath.resolve(
+                        ".gitsync-pending/alice/channels/ch-1/channel.xml"), "<two/>");
+                String hash = plugin.commitPending("alice", "One file");
+
+                assertNotNull(inRemote(hash, "channels/ch-1/channel.xml"));
+                assertNull(inRemote(hash, "channels/ch-1/old-extra.txt"));
+            }
+        }
+
+        @Test
+        void missingOrIncompletePendingCopyLeavesTheFolderInGitAlone() throws Exception {
+            startWithRemote();
+            try (var factory = mockStatic(ControllerFactory.class,
+                    org.mockito.Mockito.RETURNS_DEEP_STUBS)) {
+                saveChannel("channel.xml");
+                String hash = plugin.commitPending("alice", "Channel");
+                Path copy = repoPath.resolve(".gitsync-pending/alice/channels/ch-1");
+
+                saveChannel("channel.xml");
+                FileUtils.deleteRecursively(copy);
+                assertThrows(java.io.IOException.class,
+                        () -> plugin.commitPending("alice", "No copy"));
+
+                saveChannel("channel.xml");
+                Files.delete(copy.resolve("channel.xml"));
+                assertThrows(java.io.IOException.class,
+                        () -> plugin.commitPending("alice", "Empty copy"));
+
+                assertEquals(1, plugin.getPending("alice").size());
+                assertEquals(hash, inRemote("refs/heads/work/alice", null));
+                assertNotNull(inRemote(hash, "channels/ch-1/channel.xml"));
+            }
+        }
+
+        private void startWithRemote() throws Exception {
+            seedRemote();
+            Properties props = baseProperties();
+            props.setProperty(GitSyncProperties.REMOTE_URL, bareRepo.toUri().toString());
+            props.setProperty(GitSyncProperties.COMMIT_BRANCH_PATTERN, "work/{username}");
+            props.setProperty(GitSyncProperties.PUSH_RETRY_COUNT, "1");
+            plugin.init(props);
+            plugin.start();
+        }
+
+        private CodeTemplateLibrary library(String... templateIds) {
+            CodeTemplateLibrary library = new CodeTemplateLibrary();
+            library.setId("lib-1");
+            library.setName("Library");
+            for (String id : templateIds) {
+                library.getCodeTemplates().add(template(id));
+            }
+            return library;
+        }
+
+        private CodeTemplate template(String id) {
+            CodeTemplate template = new CodeTemplate(id);
+            template.setProperties(
+                    new BasicCodeTemplateProperties(CodeTemplateType.FUNCTION, "return 1;"));
+            return template;
+        }
+
+        private void saveLibrary(CodeTemplateLibrary library) throws Exception {
+            new PendingChangeTracker(repoPath).recordModify(
+                    "alice",
+                    new PendingChange(PendingChange.Type.CODE_TEMPLATE_LIBRARY, "lib-1", "Library",
+                            PendingChange.Action.MODIFY, 1),
+                    dir -> new ArtifactSerializer(dir).serializeCodeTemplateLibrary(library));
+        }
+
+        private void saveChannel(String... files) throws Exception {
+            new PendingChangeTracker(repoPath).recordModify(
+                    "alice",
+                    new PendingChange(PendingChange.Type.CHANNEL, "ch-1", "Channel 1",
+                            PendingChange.Action.MODIFY, 1),
+                    dir -> {
+                        Files.createDirectories(dir.resolve("channels/ch-1"));
+                        for (String file : files) {
+                            Files.writeString(dir.resolve("channels/ch-1/" + file), "<one/>");
+                        }
+                    });
+        }
+
+        /** Returns the hash of a file in a remote commit, or of the commit if file is null. */
+        private String inRemote(String revision, String file) throws Exception {
+            try (Git bare = Git.open(bareRepo.toFile())) {
+                var id = bare.getRepository().resolve(file == null ? revision : revision + ":" + file);
+                return id == null ? null : id.getName();
+            }
+        }
+
+        private void seedRemote() throws Exception {
+            Path work = Files.createTempDirectory("seed-");
+            Git.init().setBare(true).setDirectory(bareRepo.toFile()).setInitialBranch("main")
+                    .call().close();
+            try (Git seed = Git.init().setDirectory(work.toFile()).setInitialBranch("main").call()) {
+                Files.writeString(work.resolve("README.md"), "seed");
+                seed.add().addFilepattern("README.md").call();
+                seed.commit().setMessage("seed").setAuthor("seed", "seed@example.com").call();
+                seed.push().setRemote(bareRepo.toUri().toString()).add("main").call();
+            } finally {
+                FileUtils.deleteRecursivelyQuietly(work);
             }
         }
     }

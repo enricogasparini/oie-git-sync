@@ -9,6 +9,7 @@ import com.fasterxml.jackson.databind.ObjectWriter;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.mirth.connect.model.Channel;
 import com.mirth.connect.model.ChannelGroup;
+import com.mirth.connect.model.InvalidChannel;
 import com.mirth.connect.model.codetemplates.CodeTemplate;
 import com.mirth.connect.model.codetemplates.CodeTemplateLibrary;
 import com.mirth.connect.model.converters.ObjectXMLSerializer;
@@ -54,9 +55,16 @@ public class ArtifactSerializer {
     Path channelDir = repoPath.resolve("channels").resolve(channelId);
     Files.createDirectories(channelDir);
 
-    Channel clone = channel.clone();
-    clone.clearExportData();
-    String xml = ObjectXMLSerializer.getInstance().serialize(clone);
+    String xml;
+    if (channel instanceof InvalidChannel invalid) {
+      // The engine returns this if it lacks an extension that the channel uses. A clone would lose
+      // everything but the ID and name.
+      xml = invalid.getChannelXml();
+    } else {
+      Channel clone = channel.clone();
+      clone.clearExportData();
+      xml = ObjectXMLSerializer.getInstance().serialize(clone);
+    }
     Files.writeString(channelDir.resolve("channel.xml"), xml, StandardCharsets.UTF_8);
 
     Map<String, Object> metadata = new LinkedHashMap<>();
@@ -84,10 +92,31 @@ public class ArtifactSerializer {
 
   /**
    * Serialises a code template library and its templates. Returns list of relative paths for Git
-   * staging.
+   * staging. Writes nothing and throws if a template holds only an ID.
    */
   public List<String> serializeCodeTemplateLibrary(CodeTemplateLibrary library) throws IOException {
+    return writeLibrary(library, false);
+  }
+
+  /**
+   * Serialises a library that was just saved. The engine saves new templates after their library,
+   * so a template that still holds only an ID gets no file until its own save.
+   */
+  void serializePendingLibrary(CodeTemplateLibrary library) throws IOException {
+    writeLibrary(library, true);
+  }
+
+  private List<String> writeLibrary(
+      CodeTemplateLibrary library, boolean skipTemplatesWithoutContent) throws IOException {
     String libraryId = requireSafeId(library.getId());
+    if (library.getCodeTemplates() != null) {
+      for (CodeTemplate template : library.getCodeTemplates()) {
+        requireSafeId(template.getId());
+      }
+    }
+    if (!skipTemplatesWithoutContent) {
+      CodeTemplateContent.requireContent(library);
+    }
     Path libDir = repoPath.resolve("code-templates").resolve(libraryId);
     Files.createDirectories(libDir);
 
@@ -105,7 +134,10 @@ public class ArtifactSerializer {
     // Serialise each code template as a separate file
     if (templates != null) {
       for (CodeTemplate template : templates) {
-        String templateId = requireSafeId(template.getId());
+        if (!CodeTemplateContent.hasContent(template)) {
+          continue;
+        }
+        String templateId = template.getId();
         String templateXml = ObjectXMLSerializer.getInstance().serialize(template);
         Files.writeString(libDir.resolve(templateId + ".xml"), templateXml, StandardCharsets.UTF_8);
         paths.add(basePath + "/" + templateId + ".xml");

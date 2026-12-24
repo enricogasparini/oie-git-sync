@@ -10,6 +10,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectWriter;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.mirth.connect.model.codetemplates.CodeTemplate;
 import com.mirth.connect.plugins.gitsync.model.PendingChange;
 import com.mirth.connect.plugins.gitsync.model.PendingChange.Action;
 import com.mirth.connect.plugins.gitsync.model.PendingChange.Type;
@@ -24,6 +25,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Stream;
 import org.apache.logging.log4j.LogManager;
@@ -44,6 +46,7 @@ public class PendingChangeTracker {
   private static final Logger logger = LogManager.getLogger(PendingChangeTracker.class);
   private static final String PENDING_DIR = ".gitsync-pending";
   private static final String MANIFEST_FILE = "manifest.json";
+  private static final String STAGING_DIR = ".staging";
 
   /** ObjectMapper configured once — thread-safe for serialise/parse after construction. */
   private static final ObjectMapper MAPPER =
@@ -85,7 +88,7 @@ public class PendingChangeTracker {
       removeFromAllUsers(change.getType(), change.getId(), username);
 
       if (writer != null) {
-        writer.write(userDir(username));
+        writeArtefact(userDir(username), change, writer);
       }
 
       PendingChangeList list = loadManifest(username);
@@ -94,6 +97,126 @@ public class PendingChangeTracker {
 
       logger.debug(
           "Recorded pending {} {} for user {}", change.getType(), change.getAction(), username);
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /**
+   * Replaces the artefact's pending folder with what the writer produces, so files from an earlier
+   * save, such as a template since deleted, do not stay. Writes to a separate folder first: a
+   * writer that fails leaves the earlier copy whole.
+   */
+  private void writeArtefact(Path userDir, PendingChange change, ArtefactWriter writer)
+      throws IOException {
+    Path staging = userDir.resolve(STAGING_DIR);
+    FileUtils.deleteRecursively(staging);
+    Files.createDirectories(staging);
+    try {
+      writer.write(staging);
+      Path written = artefactDir(staging, change.getType(), change.getId());
+      if (Files.exists(written)) {
+        Path target = artefactDir(userDir, change.getType(), change.getId());
+        Files.createDirectories(target);
+        Path earlier = staging.resolve(".earlier");
+        Files.move(target, earlier);
+        try {
+          Files.move(written, target);
+        } catch (IOException e) {
+          Files.move(earlier, target);
+          throw e;
+        }
+      }
+    } finally {
+      FileUtils.deleteRecursivelyQuietly(staging);
+    }
+  }
+
+  /** Reads the templates in the user's pending copy of a library, or none if it is unreadable. */
+  public List<CodeTemplate> getPendingTemplates(String username, String libraryId) {
+    lock.lock();
+    try {
+      return CodeTemplateContent.readTemplates(
+          artefactDir(userDir(username), Type.CODE_TEMPLATE_LIBRARY, libraryId));
+    } catch (Exception e) {
+      logger.warn("Could not read the pending copy of library {}", LogSanitiser.clean(libraryId));
+      return List.of();
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /** Returns true if the user still has a pending change that writes this artefact. */
+  public boolean isPendingModify(String username, Type type, String id) throws IOException {
+    lock.lock();
+    try {
+      return loadManifest(username).getChanges().stream()
+          .anyMatch(
+              c -> c.getType() == type && c.getAction() == Action.MODIFY && id.equals(c.getId()));
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /**
+   * Writes the pending copy of a recorded change again. Does nothing if the change is no longer
+   * pending or the artefact was saved again since, because that save wrote a newer copy.
+   */
+  public void rewriteArtefact(String username, PendingChange change, ArtefactWriter writer)
+      throws IOException {
+    lock.lock();
+    try {
+      if (loadManifest(username).getChanges().stream().anyMatch(c -> isSameChange(c, change))) {
+        writeArtefact(userDir(username), change, writer);
+      }
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  private static boolean isSameChange(PendingChange a, PendingChange b) {
+    return a.getType() == b.getType()
+        && b.getId().equals(a.getId())
+        && a.getAction() == b.getAction()
+        && a.getRevision() == b.getRevision()
+        && Objects.equals(a.getRecordedAt(), b.getRecordedAt());
+  }
+
+  /**
+   * Replaces the artefact's folder under {@code targetRoot} with the user's pending copy. Holds the
+   * tracker lock, so a save cannot change the copy part-way. If there is no complete pending copy,
+   * leaves the target alone.
+   *
+   * @return true if the folder was replaced
+   */
+  public boolean copyPendingTo(String username, Type type, String id, Path targetRoot)
+      throws IOException {
+    lock.lock();
+    try {
+      Path source = artefactDir(userDir(username), type, id);
+      String mainFile =
+          switch (type) {
+            case CHANNEL -> "channel.xml";
+            case CODE_TEMPLATE_LIBRARY -> "library.xml";
+          };
+      if (!Files.isRegularFile(source.resolve(mainFile))) {
+        return false;
+      }
+      Path target = artefactDir(targetRoot, type, id);
+      FileUtils.deleteRecursively(target);
+      List<Path> paths;
+      try (Stream<Path> stream = Files.walk(source)) {
+        paths = stream.toList();
+      }
+      for (Path path : paths) {
+        Path copy = target.resolve(source.relativize(path));
+        if (Files.isDirectory(path)) {
+          Files.createDirectories(copy);
+        } else {
+          Files.copy(path, copy);
+        }
+      }
+      return true;
     } finally {
       lock.unlock();
     }
@@ -174,7 +297,8 @@ public class PendingChangeTracker {
   /**
    * Clears only the given committed changes from a user's pending set. Called after a successful
    * commit with the snapshot of changes that were actually committed — any change recorded while
-   * the (potentially slow) Git operation was in flight is preserved rather than silently wiped.
+   * the (potentially slow) Git operation was in flight is preserved rather than silently wiped,
+   * including a later save of an artefact that was in the snapshot.
    */
   public void clearPending(String username, List<PendingChange> committed) throws IOException {
     lock.lock();
@@ -183,13 +307,7 @@ public class PendingChangeTracker {
       PendingChangeList list = loadManifest(username);
 
       for (PendingChange done : committed) {
-        boolean removed =
-            list.getChanges()
-                .removeIf(
-                    c ->
-                        c.getType() == done.getType()
-                            && done.getId().equals(c.getId())
-                            && c.getAction() == done.getAction());
+        boolean removed = list.getChanges().removeIf(c -> isSameChange(c, done));
         if (removed && done.getAction() != Action.DELETE) {
           deleteArtefactFiles(userDir, done.getType(), done.getId());
         }
@@ -331,14 +449,14 @@ public class PendingChangeTracker {
   }
 
   private void deleteArtefactFiles(Path userDir, Type type, String id) throws IOException {
+    FileUtils.deleteRecursively(artefactDir(userDir, type, id));
+  }
+
+  private static Path artefactDir(Path root, Type type, String id) throws IOException {
     String safeId = ArtifactSerializer.requireSafeId(id);
-    Path artefactDir =
-        switch (type) {
-          case CHANNEL -> userDir.resolve("channels").resolve(safeId);
-          case CODE_TEMPLATE_LIBRARY -> userDir.resolve("code-templates").resolve(safeId);
-        };
-    if (Files.exists(artefactDir)) {
-      FileUtils.deleteRecursively(artefactDir);
-    }
+    return switch (type) {
+      case CHANNEL -> root.resolve("channels").resolve(safeId);
+      case CODE_TEMPLATE_LIBRARY -> root.resolve("code-templates").resolve(safeId);
+    };
   }
 }

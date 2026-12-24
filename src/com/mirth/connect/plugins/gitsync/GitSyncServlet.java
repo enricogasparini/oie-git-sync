@@ -101,13 +101,24 @@ public class GitSyncServlet extends MirthServlet implements GitSyncServletInterf
 
   /**
    * If an API key is configured, validates the X-GitSync-API-Key header. Returns silently when no
-   * key is configured (backward compatible). Throws 403 on mismatch. The comparison is
-   * constant-time so response timing cannot leak how much of a guessed key matched.
+   * key is configured (backward compatible). Throws 403 on mismatch, or if the configured key
+   * cannot be decrypted. The comparison is constant-time so response timing cannot leak how much of
+   * a guessed key matched.
    */
   private void validateApiKey() {
-    String configuredKey = GitSyncPlugin.getInstance().getApiKey();
-    if (configuredKey == null || configuredKey.isEmpty()) {
+    GitSyncPlugin plugin = GitSyncPlugin.getInstance();
+    if (!plugin.isApiKeyConfigured()) {
       return;
+    }
+    String configuredKey = plugin.getApiKey();
+    if (configuredKey == null || configuredKey.isEmpty()) {
+      logger.error(
+          "Refused a promotion request: an API key is configured but could not be decrypted. "
+              + "Set the apiKey property again to recover.");
+      throw new MirthApiException(
+          Response.status(Response.Status.FORBIDDEN)
+              .entity("The API key check could not be completed. See the server log.")
+              .build());
     }
     String provided = request.getHeader("X-GitSync-API-Key");
     boolean valid =

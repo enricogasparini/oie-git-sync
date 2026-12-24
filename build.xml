@@ -328,6 +328,9 @@
     <path id="test.runtime.classpath">
         <pathelement location="${classes.dir}" />
         <pathelement location="${test.classes.dir}" />
+        <!-- The engine patches some Rhino classes. As on a running server, its copies must come
+             before the Rhino jar, or its XML serialiser cannot start. -->
+        <pathelement location="${engine.dir}/server/setup/server-lib/mirth-client-core.jar" />
         <path refid="compile.classpath" />
         <fileset dir="${test.lib.dir}" erroronmissingdir="false">
             <include name="*.jar" />
