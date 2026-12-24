@@ -109,8 +109,8 @@ Every endpoint is under `/api/extensions/gitsync/` and needs an OIE login.
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `commitHash` | string | Tip of the base branch | Commit to promote from. The plugin resets the working tree to it, so the imported content matches the commit exactly. The request fails if the commit does not exist |
-| `deploy` | boolean | `false` | Deploys the channels that imported, even if the result has errors for other artefacts |
-| `overwrite` | boolean | `true` | Replaces what the target holds. **Always send this field**, because an XML request that leaves it out arrives as `false`. `false` does not protect channels, so an import still overwrites edits made there. If a changed library, code template or channel group has different content and a different revision number on the target, `false` makes the import fail and import none of that type |
+| `deploy` | boolean | `false` | Deploys the channels that imported, even if the result has errors for other artefacts. Leaves out any channel that is not valid on the target |
+| `overwrite` | boolean | `true` | Replaces what the target holds. A request that leaves the field out gets the default. `false` does not protect channels, so an import still overwrites edits made there. If a changed library, code template or channel group has different content and a different revision number on the target, `false` makes the import fail and import none of that type |
 | `channelIds` | set | None | Channels to promote. None means all changed channels. It filters channels only, so changed libraries, groups, global scripts and the configuration map still import in full |
 | `dryRun` | boolean | `false` | Previews without applying |
 | `fresh` | boolean | `false` | Recovery mode: ignores `lastPromotedCommit` and imports everything in the commit. **Restore from Main** uses it |
@@ -143,13 +143,15 @@ The example leaves out some fields. Each record also has the artefact ID and typ
 
 | Artefact | Engine call | What happens on the target |
 |---|---|---|
-| Channels | `ChannelController.updateChannel` | Keeps the target's metadata (enabled state and pruning settings) and tags, so promoting does not re-enable a channel that someone disabled there |
-| Code template libraries | `CodeTemplateController.updateLibrariesAndTemplates` | Merges with the target's unchanged libraries, so a partial promotion never deletes them. Removes a template that a changed library no longer has in Git, unless it moved to another library. Reports an error if `library.xml` lists a template that has no file. Skips a template file without code, adds a warning and keeps any copy on the target |
+| Channels | `ChannelController.updateChannel` | Keeps the target's metadata (enabled state and pruning settings) and tags, so promoting does not re-enable a channel that someone disabled there. Stores a channel that is not valid on the target, usually because the target lacks an extension, and adds a warning. Reports an error instead if the target already has a working copy |
+| Code template libraries | `CodeTemplateController.updateLibrariesAndTemplates` | Merges with the target's unchanged libraries, so a partial promotion never deletes them. Removes a template that a changed library no longer has in Git, unless it moved to another library. Reports an error if `library.xml` lists a template that has no file, and ignores a file that it does not list. Skips a template file without code, adds a warning and keeps any copy on the target |
 | Channel groups | `ChannelController.updateChannelGroups` | Merges with the target's unchanged groups |
 | Global scripts | `ScriptController.setGlobalScripts` | Replaces all four if any changed. A script file missing from Git blanks that script |
 | Configuration map | `ConfigurationController.setConfigurationProperties` | Adds new keys with empty values and the template's comments. Never overwrites an existing value |
 
 An incremental import removes a channel, library or group that Git no longer has. An import with no `lastPromotedCommit`, or with `fresh`, removes none of them.
+
+The import does not remove a deployed channel. It adds a warning that names it, and later imports do not try again.
 
 The import also removes nothing of a type if it cannot read a changed artefact of that type from Git. For libraries and groups, it then imports none of that type either.
 

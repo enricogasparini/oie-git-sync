@@ -13,6 +13,8 @@ The call can also deploy the channels, which starts them with the new configurat
 
 **A promotion also deletes.** It removes any channel, library or group that someone deleted in Git since the last promotion, and a pipeline gets no confirmation prompt. The [preview](#preview-the-change) shows these as `REMOVE` records.
 
+The target keeps any deployed channel, and the result has a warning that names it. Undeploy and delete it yourself, because later promotions do not try again.
+
 If the target cannot read a changed channel, library or group from Git, it removes nothing of that type and reports an error.
 
 ## Before you start
@@ -37,15 +39,16 @@ curl -X POST https://prod-oie:8443/api/extensions/gitsync/promote/preview \
 
 **Check `<errors>` as well as the records**, because a preview can also return `<success>false</success>`. It reports each changed file that the target cannot read from Git.
 
-The `<warnings>` element names each code template that has no code in Git, which a promotion skips, leaving any copy on the target as it is.
+The `<warnings>` element names two kinds of problem, and neither makes a promotion fail:
 
-These warnings do not make a promotion fail. Before you promote again, [repair the files in Git](upgrading.md#repair-git-and-the-targets).
+- **A code template that has no code in Git.** The promotion skips it and leaves any copy on the target as it is. Before you promote again, [repair the files in Git](upgrading.md#repair-git-and-the-targets).
+- **A channel that is not valid on the target**, usually because the target lacks an extension. The promotion stores the channel but does not deploy it. If the target already has a working copy, this is an error instead.
 
 ## Promote
 
 Check what `overwrite` and `deploy` do before you send the request:
 
-- **`overwrite` set to `false` does not protect channels.** The import still replaces channel edits made on the target. It also fails for any changed library, code template or channel group whose revision number differs on the target, even if nobody edited it there.
+- **`overwrite` is `true` if you leave it out.** Setting it to `false` does not protect channels, so the import still replaces channel edits made on the target. With `false`, it also fails for any changed library, code template or channel group whose revision number differs on the target, even if nobody edited it there.
 - **`deploy` set to `true` does not wait for a clean import.** The target deploys the channels that imported, even if another part of the import failed.
 
 This call imports the changes and deploys the channels:

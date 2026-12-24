@@ -46,8 +46,6 @@ A complete file also has a `<name>` and a `<properties>` element. That includes 
 5. On each target that imported an affected file, [import from Git](using-git-sync.md#import-from-git) or [promote from your pipeline](promotion.md).
 6. Open the same templates on each target and check that the code is back.
 
-## Remove a template that is in two libraries
+## Files left behind by earlier versions
 
-Versions up to 1.0.1 left the old file in Git when a template moved to another library. An import that includes both libraries then fails with `belongs to more than one library`, and imports no libraries.
-
-To fix it, follow steps 2 to 5 above on the server that has the template in the correct library. The snapshot replaces the folder of every library, so the extra file goes.
+Versions up to 1.0.1 left the old file in Git when someone moved a template to another library or deleted it. The new version ignores a template file that `library.xml` does not list, so these files do no harm. A snapshot removes them, because it replaces the folder of every library.

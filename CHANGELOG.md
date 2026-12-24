@@ -23,9 +23,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A commit stops, and keeps the pending change, if the pending copy of a channel
   is missing or incomplete. Before, the plugin cleared the change. Save the
   channel again, or discard your pending changes.
-- An import with `overwrite` off now fails if the target has a different revision
-  of a changed library, template or channel group. Before, it reported success
-  without importing them.
+- An import with `overwrite` set to false now fails if the target has a different
+  revision of a changed library, template or channel group. Before, it reported
+  success without importing them.
+- A promotion request that leaves out `overwrite` now gets the documented default,
+  true. Before, the server read it as false.
+- An import stores a channel that is not valid on the target, usually because the
+  target lacks an extension, but gives a warning and does not deploy it. It
+  refuses to replace a working copy with one.
 - An import fails if it cannot merge the configuration map. Before, it only gave
   a warning.
 - The plugin refuses to commit to the base branch if push is off and the clone
@@ -50,6 +55,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and stops if the engine returns an older version than the one saved. This can
   happen with a read-only database replica that lags behind.
 - An import no longer deletes a template that moved to another library.
+- A snapshot now keeps the whole of a channel whose extension the server lacks.
+  Before, it wrote the channel without its scripts and connector settings, and
+  the next import could overwrite a good copy.
+- An import ignores a template file that the library does not list. Version 1.0.1
+  left such files behind when someone moved or deleted a template.
+- An import no longer records a deployed channel as removed. The engine keeps such
+  a channel, so the import gives a warning that names it.
 - An import that the engine refuses, in full or in part, now fails, so the next
   import tries it again. Before, the plugin reported success and skipped the
   change from then on.
