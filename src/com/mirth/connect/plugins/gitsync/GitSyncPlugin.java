@@ -721,6 +721,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
                 if (configProps == null || configProps.isEmpty()) {
                   return 0;
                 }
+                clearSyncDirectory(workingTreeRoot, "config-map");
                 wtSerializer.serializeConfigMapTemplate(configProps);
                 return 1;
               });

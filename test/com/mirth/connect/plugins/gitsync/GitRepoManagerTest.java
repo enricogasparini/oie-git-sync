@@ -397,6 +397,74 @@ class GitRepoManagerTest {
     }
 
     @Nested
+    @DisplayName("Symbolic links in the repository")
+    class SymbolicLinks {
+
+        @TempDir
+        Path root;
+
+        private Path outside;
+
+        private String remoteWithLinks() throws Exception {
+            outside = Files.createDirectories(root.resolve("outside"));
+            Files.writeString(outside.resolve("server.properties"), "keep");
+            String url = seedBareRemote(root.resolve("bare"));
+            try (Git work = Git.cloneRepository().setURI(url)
+                    .setDirectory(root.resolve("work").toFile()).call()) {
+                Path tree = root.resolve("work");
+                Files.createDirectories(tree.resolve("config-map"));
+                Files.createSymbolicLink(tree.resolve("config-map/config-map-template.json"),
+                        outside.resolve("server.properties"));
+                Files.createSymbolicLink(tree.resolve("channels"), outside);
+                work.add().addFilepattern(".").call();
+                work.commit().setMessage("links").setSign(false).call();
+                work.push().call();
+            }
+            return url;
+        }
+
+        private void writeThroughTheLinks(GitRepoManager mgr) throws Exception {
+            String hash = mgr.commitToBranch("work/x", tree -> {
+                FileUtils.deleteRecursively(tree.resolve("channels"));
+                Files.createDirectories(tree.resolve("channels"));
+                Files.writeString(tree.resolve("channels/new.xml"), "<new/>");
+                Files.writeString(tree.resolve("config-map/config-map-template.json"), "{}");
+            }, List.of("channels", "config-map"), null, "write");
+            assertNotNull(hash);
+            assertEquals("keep", Files.readString(outside.resolve("server.properties")));
+            assertFalse(Files.exists(outside.resolve("new.xml")));
+        }
+
+        @Test
+        void aNewCloneNeverWritesThroughALink() throws Exception {
+            GitRepoManager mgr = new GitRepoManager(root.resolve("clone"));
+            mgr.init(remoteWithLinks());
+            try {
+                assertTrue(Files.isRegularFile(root.resolve("clone/channels")));
+                writeThroughTheLinks(mgr);
+            } finally {
+                mgr.close();
+            }
+        }
+
+        @Test
+        void anExistingCloneLosesItsLinks() throws Exception {
+            String url = remoteWithLinks();
+            Git.cloneRepository().setURI(url).setDirectory(root.resolve("clone").toFile()).call()
+                    .close();
+            assertTrue(Files.isSymbolicLink(root.resolve("clone/channels")));
+            GitRepoManager mgr = new GitRepoManager(root.resolve("clone"));
+            mgr.init(url);
+            try {
+                assertFalse(Files.isSymbolicLink(root.resolve("clone/channels")));
+                writeThroughTheLinks(mgr);
+            } finally {
+                mgr.close();
+            }
+        }
+    }
+
+    @Nested
     @DisplayName("commitToBranch() and push")
     class CommitToBranchTests {
 

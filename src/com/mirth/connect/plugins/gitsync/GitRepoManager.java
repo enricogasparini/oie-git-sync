@@ -15,6 +15,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.stream.Stream;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.eclipse.jgit.api.AddCommand;
@@ -103,6 +104,7 @@ public class GitRepoManager {
       if (isGitRepo(repoDir)) {
         logger.info("Opening existing Git repository at {}", repoPath);
         git = Git.open(repoDir);
+        useNoSymlinks();
 
         // Ensure remote is configured (may have been added after initial init)
         if (remoteUrl != null && !remoteUrl.isBlank()) {
@@ -128,7 +130,12 @@ public class GitRepoManager {
                 .setDirectory(repoDir)
                 .setBranch(branch)
                 .setCredentialsProvider(credentialsProvider)
+                .setNoCheckout(true)
                 .call();
+        useNoSymlinks();
+        if (git.getRepository().exactRef("refs/remotes/" + remoteName + "/" + branch) != null) {
+          checkoutBaseBranch();
+        }
       } else {
         logger.info("Initialising new Git repository at {}", repoPath);
         Files.createDirectories(repoPath);
@@ -159,6 +166,27 @@ public class GitRepoManager {
     } finally {
       gitLock.unlock();
     }
+  }
+
+  /**
+   * Makes Git check out a symbolic link as a small text file. Otherwise a link in the repository
+   * could make the plugin read or replace a file outside the clone. Removes the links that an
+   * earlier version checked out, and the next operation puts the text files in their place.
+   */
+  private void useNoSymlinks() throws IOException {
+    StoredConfig config = git.getRepository().getConfig();
+    if (!config.getBoolean("core", "symlinks", true)) {
+      return;
+    }
+    List<Path> links;
+    try (Stream<Path> files = Files.walk(repoPath)) {
+      links = files.filter(file -> !file.equals(repoPath) && Files.isSymbolicLink(file)).toList();
+    }
+    for (Path link : links) {
+      Files.delete(link);
+    }
+    config.setBoolean("core", null, "symlinks", false);
+    config.save();
   }
 
   /**
