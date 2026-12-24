@@ -23,8 +23,10 @@ import com.mirth.connect.model.Channel;
 import com.mirth.connect.model.Connector;
 import com.mirth.connect.model.ExtensionPermission;
 import com.mirth.connect.model.ServerEventContext;
+import com.mirth.connect.model.codetemplates.BasicCodeTemplateProperties;
 import com.mirth.connect.model.codetemplates.CodeTemplate;
 import com.mirth.connect.model.codetemplates.CodeTemplateLibrary;
+import com.mirth.connect.model.codetemplates.CodeTemplateProperties.CodeTemplateType;
 import com.mirth.connect.model.converters.ObjectXMLSerializer;
 import com.mirth.connect.plugins.gitsync.model.GitSyncStatus;
 import com.mirth.connect.plugins.gitsync.model.PendingChange;
@@ -509,11 +511,14 @@ class GitSyncPluginTest {
                 xml.when(ObjectXMLSerializer::getInstance).thenReturn(serializer);
                 when(serializer.serialize(any())).thenAnswer(call ->
                         call.getArgument(0) instanceof CodeTemplate template
-                                ? template.getId() : "library");
+                                ? template.getId()
+                                : ((CodeTemplateLibrary) call.getArgument(0)).getCodeTemplates()
+                                        .stream().map(CodeTemplate::getId)
+                                        .collect(java.util.stream.Collectors.joining(",")));
                 when(serializer.deserialize(anyString(), eq(CodeTemplate.class)))
-                        .thenAnswer(call -> new CodeTemplate(call.<String>getArgument(0)));
+                        .thenAnswer(call -> template(call.<String>getArgument(0)));
                 when(serializer.deserialize(anyString(), eq(CodeTemplateLibrary.class)))
-                        .thenAnswer(call -> library());
+                        .thenAnswer(call -> library(call.<String>getArgument(0).split(",")));
 
                 saveLibrary(library("t1", "t2"));
                 String first = plugin.commitPending("alice", "Two templates");
@@ -604,9 +609,16 @@ class GitSyncPluginTest {
             library.setId("lib-1");
             library.setName("Library");
             for (String id : templateIds) {
-                library.getCodeTemplates().add(new CodeTemplate(id));
+                library.getCodeTemplates().add(template(id));
             }
             return library;
+        }
+
+        private CodeTemplate template(String id) {
+            CodeTemplate template = new CodeTemplate(id);
+            template.setProperties(
+                    new BasicCodeTemplateProperties(CodeTemplateType.FUNCTION, "return 1;"));
+            return template;
         }
 
         private void saveLibrary(CodeTemplateLibrary library) throws Exception {

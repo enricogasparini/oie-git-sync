@@ -21,8 +21,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mirth.connect.model.Channel;
 import com.mirth.connect.model.ChannelGroup;
 import com.mirth.connect.model.Connector;
+import com.mirth.connect.model.codetemplates.BasicCodeTemplateProperties;
 import com.mirth.connect.model.codetemplates.CodeTemplate;
 import com.mirth.connect.model.codetemplates.CodeTemplateLibrary;
+import com.mirth.connect.model.codetemplates.CodeTemplateProperties.CodeTemplateType;
 import com.mirth.connect.model.converters.ObjectXMLSerializer;
 import com.mirth.connect.util.ConfigurationProperty;
 
@@ -253,8 +255,10 @@ class ArtifactSerializerTest {
         @Test
         void writesLibraryXmlAndOneXmlPerTemplate() throws Exception {
             CodeTemplate t1 = new CodeTemplate("tmpl-1");
+            t1.setProperties(new BasicCodeTemplateProperties(CodeTemplateType.FUNCTION, "a"));
             t1.setName("utils");
             CodeTemplate t2 = new CodeTemplate("tmpl-2");
+            t2.setProperties(new BasicCodeTemplateProperties(CodeTemplateType.FUNCTION, "b"));
             t2.setName("parsers");
 
             CodeTemplateLibrary library = new CodeTemplateLibrary();
@@ -279,6 +283,19 @@ class ArtifactSerializerTest {
             assertTrue(Files.exists(repo.resolve("code-templates/lib-x/library.xml")));
             assertTrue(Files.exists(repo.resolve("code-templates/lib-x/tmpl-1.xml")));
             assertTrue(Files.exists(repo.resolve("code-templates/lib-x/tmpl-2.xml")));
+        }
+
+        @Test
+        void refusesALibraryWhoseTemplatesHoldOnlyAnId() {
+            CodeTemplateLibrary library = new CodeTemplateLibrary();
+            library.setId("lib-x");
+            library.setName("Library X");
+            library.getCodeTemplates().add(new CodeTemplate("tmpl-1"));
+
+            org.junit.jupiter.api.Assertions.assertThrows(IllegalStateException.class,
+                    () -> sut.serializeCodeTemplateLibrary(library));
+
+            assertFalse(Files.exists(repo.resolve("code-templates")));
         }
 
         @Test

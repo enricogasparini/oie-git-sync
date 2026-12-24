@@ -219,7 +219,33 @@ class PromotionService {
       result.addRecord(
           SyncRecord.success(
               ArtifactType.CODE_TEMPLATE_LIBRARY, action, libraryId, libraryId, commit));
+      if (action == Action.PROMOTE) {
+        try {
+          for (CodeTemplate template :
+              CodeTemplateContent.readTemplates(codeTmplDir.resolve(libraryId))) {
+            if (!CodeTemplateContent.hasContent(template)) {
+              warnNoContent(libraryId, template, result);
+            }
+          }
+        } catch (Exception e) {
+          result.addWarning(
+              "Could not read code template library " + libraryId + ": " + e.getMessage());
+        }
+      }
     }
+  }
+
+  private static void warnNoContent(
+      String libraryId, CodeTemplate template, PromotionResult result) {
+    String warning =
+        "Code template "
+            + template.getId()
+            + " in library "
+            + libraryId
+            + " has no code in Git, so the import skips it and leaves any copy on this server as it"
+            + " is. Take a full snapshot on the source server, merge it, then import again.";
+    logger.warn(LogSanitiser.clean(warning));
+    result.addWarning(warning);
   }
 
   private void previewChannelGroups(Set<String> groupIds, String commit, PromotionResult result) {
@@ -382,6 +408,7 @@ class PromotionService {
               libDir,
               libXml,
               libraryId,
+              ctController,
               commit,
               result,
               updatedLibraries,
@@ -482,6 +509,7 @@ class PromotionService {
       Path libDir,
       Path libXml,
       String libraryId,
+      CodeTemplateController ctController,
       String commit,
       PromotionResult result,
       List<CodeTemplateLibrary> librariesToUpdate,
@@ -493,31 +521,27 @@ class PromotionService {
           (CodeTemplateLibrary)
               ObjectXMLSerializer.getInstance().deserialize(xml, CodeTemplateLibrary.class);
 
+      // The IDs in Git include templates without content, so the target keeps its copy of them.
+      Set<String> templateIds = new HashSet<>();
+      List<CodeTemplate> listed = new ArrayList<>();
       List<CodeTemplate> templates = new ArrayList<>();
-      try (var s = Files.list(libDir)) {
-        for (Path tmplFile : s.toList()) {
-          Path fileNamePath = tmplFile.getFileName();
-          if (fileNamePath == null) {
-            continue;
+      for (CodeTemplate template : CodeTemplateContent.readTemplates(libDir)) {
+        templateIds.add(template.getId());
+        if (CodeTemplateContent.hasContent(template)) {
+          templates.add(template);
+          listed.add(template);
+        } else {
+          // The engine would store it as it is, which removes the code and then stops the build of
+          // every script that uses the library.
+          warnNoContent(libraryId, template, result);
+          if (ctController.getCodeTemplateById(template.getId()) != null) {
+            listed.add(template);
           }
-          String fileName = fileNamePath.toString();
-          if (!fileName.endsWith(".xml") || "library.xml".equals(fileName)) {
-            continue;
-          }
-          String tmplXml = Files.readString(tmplFile, StandardCharsets.UTF_8);
-          CodeTemplate tmpl =
-              (CodeTemplate)
-                  ObjectXMLSerializer.getInstance().deserialize(tmplXml, CodeTemplate.class);
-          templates.add(tmpl);
         }
       }
-      library.setCodeTemplates(templates);
+      library.setCodeTemplates(listed);
       librariesToUpdate.add(library);
       templatesToUpdate.addAll(templates);
-      Set<String> templateIds = new HashSet<>();
-      for (CodeTemplate template : templates) {
-        templateIds.add(template.getId());
-      }
       gitTemplateIdsByLibrary.put(libraryId, templateIds);
       result.addRecord(
           SyncRecord.success(

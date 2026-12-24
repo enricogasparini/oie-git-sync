@@ -408,8 +408,18 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       return;
     }
 
-    String username = resolveUsername(context);
+    recordLibrary(library, resolveUsername(context));
+  }
+
+  /**
+   * Records a library as a pending change, with the templates as the engine holds them. The object
+   * that the hook receives lists only template IDs. If the templates cannot be loaded, the earlier
+   * pending copy stays as it is.
+   */
+  private void recordLibrary(CodeTemplateLibrary library, String username) {
     try {
+      // Load before taking the tracker lock, so the engine is never called while holding it.
+      CodeTemplateLibrary loaded = CodeTemplateContent.load(library);
       PendingChange change =
           new PendingChange(
               PendingChange.Type.CODE_TEMPLATE_LIBRARY,
@@ -420,7 +430,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       pendingTracker.recordModify(
           username,
           change,
-          userDir -> new ArtifactSerializer(userDir).serializeCodeTemplateLibrary(library));
+          userDir -> new ArtifactSerializer(userDir).serializePendingLibrary(loaded));
 
       logger.info(
           "Pending change recorded: code template library '{}' modified by {}",
@@ -468,8 +478,37 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
 
   @Override
   public void save(CodeTemplate codeTemplate, ServerEventContext context) {
-    // Individual code templates are saved as part of their library.
-    // The library save hook handles serialisation of all templates.
+    if (!enabled || !syncCodeTemplates || SyncGuard.isSuppressed() || !isContributor()) {
+      return;
+    }
+
+    // Git holds a template as part of its library. The engine saves templates after their library,
+    // and does not call the library hook at all if only the code changed.
+    String username = resolveUsername(context);
+    try {
+      CodeTemplateController controller =
+          ControllerFactory.getFactory().createCodeTemplateController();
+      for (CodeTemplateLibrary library : controller.getLibraries(null, false)) {
+        if (library.getCodeTemplates().stream()
+            .anyMatch(t -> codeTemplate.getId().equals(t.getId()))) {
+          // getLibraries leaves out templates that the engine has yet to save.
+          CodeTemplateLibrary complete = controller.getLibraryById(library.getId());
+          recordLibrary(complete != null ? complete : library, username);
+        }
+      }
+    } catch (Exception e) {
+      logger.error(
+          "Failed to track pending change for code template '{}' ({})",
+          codeTemplate.getName(),
+          codeTemplate.getId(),
+          e);
+      recordFailure(
+          ArtifactType.CODE_TEMPLATE_LIBRARY,
+          Action.SAVE,
+          codeTemplate.getId(),
+          codeTemplate.getName(),
+          e);
+    }
   }
 
   @Override
@@ -520,6 +559,14 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     }
     if (repoManager == null || !repoManager.isInitialised()) {
       throw new IllegalStateException("Git repository is not initialised");
+    }
+
+    if (syncCodeTemplates) {
+      // Check first: a library left out of a snapshot would count as deleted.
+      ControllerFactory.getFactory()
+          .createCodeTemplateController()
+          .getLibraries(null, true)
+          .forEach(CodeTemplateContent::requireContent);
     }
 
     List<SyncRecord> syncRecords = new ArrayList<>();
@@ -758,6 +805,8 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       return null;
     }
 
+    refreshIncompleteLibraries(username, pending);
+
     String driftPattern = currentProperties.getProperty(GitSyncProperties.DRIFT_BRANCH_PATTERN, "");
     String targetBranch =
         driftPattern.isBlank()
@@ -819,6 +868,13 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
                     "No pending copy of {} {}, so its files in Git stay as they are",
                     change.getType(),
                     LogSanitiser.clean(change.getId()));
+              } else if (change.getType() == PendingChange.Type.CODE_TEMPLATE_LIBRARY
+                  && !CodeTemplateContent.isComplete(
+                      workingTreeRoot.resolve("code-templates").resolve(change.getId()))) {
+                throw new IOException(
+                    "Code template library '"
+                        + change.getName()
+                        + "' was saved during the commit. Nothing was committed. Commit again.");
               }
             }
           }
@@ -1175,6 +1231,55 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     addLogRecord(record);
     status.recordSuccess(hash);
     eventLogger.logSync(name, action.name(), hash);
+  }
+
+  /**
+   * Loads from the engine each pending library whose copy lacks the content of a template. An older
+   * version of the plugin wrote such copies, and a new template lacks content until the engine
+   * saves it. Refuses the commit if the content is still missing.
+   */
+  private void refreshIncompleteLibraries(String username, PendingChangeList pending) {
+    for (PendingChange change : pending.getChanges()) {
+      if (change.getType() != PendingChange.Type.CODE_TEMPLATE_LIBRARY
+          || change.getAction() == PendingChange.Action.DELETE) {
+        continue;
+      }
+      try {
+        ArtifactSerializer.requireSafeId(change.getId());
+        if (pendingTracker.isLibraryComplete(username, change.getId())) {
+          continue;
+        }
+        CodeTemplateLibrary library =
+            ControllerFactory.getFactory()
+                .createCodeTemplateController()
+                .getLibraryById(change.getId());
+        if (library == null) {
+          throw new IllegalStateException("This server no longer has the library");
+        }
+        CodeTemplateLibrary loaded = CodeTemplateContent.load(library);
+        pendingTracker.rewriteArtefact(
+            username,
+            change,
+            userDir -> new ArtifactSerializer(userDir).serializeCodeTemplateLibrary(loaded));
+      } catch (Exception e) {
+        IllegalStateException refusal =
+            new IllegalStateException(
+                "Cannot commit code template library '"
+                    + change.getName()
+                    + "', because its pending copy lacks template code: "
+                    + e.getMessage()
+                    + ". Nothing was committed. Save the library again and retry, or discard the"
+                    + " pending changes.",
+                e);
+        recordFailure(
+            ArtifactType.CODE_TEMPLATE_LIBRARY,
+            Action.SAVE,
+            change.getId(),
+            change.getName(),
+            refusal);
+        throw refusal;
+      }
+    }
   }
 
   private void recordFailure(

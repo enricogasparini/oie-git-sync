@@ -125,6 +125,41 @@ public class PendingChangeTracker {
     }
   }
 
+  /** Returns true if the user's pending copy of a library holds all its templates in full. */
+  public boolean isLibraryComplete(String username, String libraryId) throws IOException {
+    lock.lock();
+    try {
+      return CodeTemplateContent.isComplete(
+          artefactDir(userDir(username), Type.CODE_TEMPLATE_LIBRARY, libraryId));
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /**
+   * Writes the pending copy of a recorded change again. Does nothing if the change is no longer
+   * pending or the artefact was saved again since, because that save wrote a newer copy.
+   */
+  public void rewriteArtefact(String username, PendingChange change, ArtefactWriter writer)
+      throws IOException {
+    lock.lock();
+    try {
+      if (loadManifest(username).getChanges().stream().anyMatch(c -> isSameChange(c, change))) {
+        writeArtefact(userDir(username), change, writer);
+      }
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  private static boolean isSameChange(PendingChange a, PendingChange b) {
+    return a.getType() == b.getType()
+        && b.getId().equals(a.getId())
+        && a.getAction() == b.getAction()
+        && a.getRevision() == b.getRevision()
+        && Objects.equals(a.getRecordedAt(), b.getRecordedAt());
+  }
+
   /**
    * Replaces the artefact's folder under {@code targetRoot} with the user's pending copy. Holds the
    * tracker lock, so a save cannot change the copy part-way. If there is no complete pending copy,
@@ -250,15 +285,7 @@ public class PendingChangeTracker {
       PendingChangeList list = loadManifest(username);
 
       for (PendingChange done : committed) {
-        boolean removed =
-            list.getChanges()
-                .removeIf(
-                    c ->
-                        c.getType() == done.getType()
-                            && done.getId().equals(c.getId())
-                            && c.getAction() == done.getAction()
-                            && c.getRevision() == done.getRevision()
-                            && Objects.equals(c.getRecordedAt(), done.getRecordedAt()));
+        boolean removed = list.getChanges().removeIf(c -> isSameChange(c, done));
         if (removed && done.getAction() != Action.DELETE) {
           deleteArtefactFiles(userDir, done.getType(), done.getId());
         }
