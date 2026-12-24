@@ -72,7 +72,23 @@ A commit also stops, and keeps your changes pending, if the plugin has no comple
 
 With push off, every commit stays in the local clone. After you turn push on, the next commit to a branch publishes that branch only.
 
-The default branch pattern includes the date, so today's commit does not publish a branch left over from yesterday. Push that one from the clone with Git.
+The default branch pattern includes the date, so today's commit does not publish a branch left over from yesterday.
+
+### Find commits that were never pushed
+
+The settings panel shows a warning under the status bar if the local clone has commits that never reached the remote. It names each branch and its number of commits. You see the same warning when you turn push on, and it goes to the server log.
+
+The plugin does not push these branches for you. Push each one from the local clone with Git:
+
+```bash
+git push origin <branch>
+```
+
+The check does not contact the remote. It uses what the clone learned at its last fetch or push, so it can list a branch that someone pushed by other means.
+
+After you change the remote URL, it can list every branch until the next fetch. A clone without a remote gets no warning.
+
+### How the plugin compares branches
 
 The plugin never merges. With push on, it compares the local branch with the remote before each commit:
 
@@ -100,7 +116,7 @@ A snapshot also removes from that branch any channel, library, group or script t
 
 1. Click **Import from Git**. The plugin fetches the base branch and lists what would change.
 2. Review the preview. `REMOVE` means that Git no longer has the artefact, so the import deletes it from this node. It leaves a deployed channel in place and gives a warning. Any errors and warnings appear below the list.
-3. Tick **Deploy channels after import** if you want the plugin to deploy them. It deploys the channels that imported, even if another part of the import failed.
+3. Tick **Deploy channels after import** if you want the plugin to deploy them. If any part of the import fails, it deploys none of them. Fix the errors and import again, which deploys them all.
 4. Click **Apply**. The import overwrites any local edits to the listed items. It skips any code template that has no code in Git.
 5. Set a value for any new configuration map keys, which arrive empty.
 

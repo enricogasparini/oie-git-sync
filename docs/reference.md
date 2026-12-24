@@ -55,6 +55,7 @@ The last four settings (Channels, Code Templates, Global Scripts and Channel Gro
 | `pushRetryCount` | `3` | Number of push attempts. The plugin always makes at least one. If all fail, it undoes the commit |
 | `pushRetryDelayMs` | `2000` | Wait before the second attempt. It doubles each time, up to 30 seconds |
 | `lastPromotedCommit` | None | The plugin sets this after each clean promotion |
+| `partlyImportedCommits` | None | The plugin adds each commit whose import had errors, and clears the list after a clean promotion. The next import covers what changed since each of them |
 
 **Saving the settings panel clears every property in this table.** That turns off the API key check and drift tracking, and makes the next import cover everything on the base branch. That import removes no channels, libraries or groups, so one deleted in Git since the last promotion stays on the target. Set the properties again after you save the panel.
 
@@ -93,7 +94,7 @@ Every endpoint is under `/api/extensions/gitsync/` and needs an OIE login.
 
 | Method | Path | Permission | Description |
 |---|---|---|---|
-| GET | `/status` | View Status | Node role, pending count across all users, last commit, error count and recent records |
+| GET | `/status` | View Status | Node role, pending count across all users, last commit, error count, recent records and `unpushedBranches`: the name and commit count of each [branch with commits that never reached the remote](using-git-sync.md#find-commits-that-were-never-pushed) |
 | GET | `/pending?username=X` | View Status | Pending changes for one user (current user if omitted) |
 | POST | `/pending/commit?username=X&message=Y` | Manage Settings | Commits the user's pending changes to their feature branch |
 | POST | `/pending/discard?username=X` | Manage Settings | Discards the user's pending changes |
@@ -109,8 +110,8 @@ Every endpoint is under `/api/extensions/gitsync/` and needs an OIE login.
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `commitHash` | string | Tip of the base branch | Commit to promote from. The plugin resets the working tree to it, so the imported content matches the commit exactly. The request fails if the commit does not exist |
-| `deploy` | boolean | `false` | Deploys the channels that imported, even if the result has errors for other artefacts. Leaves out any channel that is not valid on the target |
-| `overwrite` | boolean | `true` | Replaces what the target holds. A request that leaves the field out gets the default. `false` does not protect channels, so an import still overwrites edits made there. If a changed library, code template or channel group has different content and a different revision number on the target, `false` makes the import fail and import none of that type |
+| `deploy` | boolean | `false` | Deploys the channels that imported. If the import has any error, it deploys none and adds a warning. Leaves out any channel that is not valid on the target |
+| `overwrite` | boolean | `true` | Replaces what the target holds. A request that leaves the field out gets the default. `false` keeps a channel that [may have local edits](#how-an-import-finds-local-edits) and reports an error for it. If a changed library, code template or channel group has different content and a different revision number on the target, `false` makes the import fail and import none of that type |
 | `channelIds` | set | None | Channels to promote. None means all changed channels. It filters channels only, so changed libraries, groups, global scripts and the configuration map still import in full |
 | `dryRun` | boolean | `false` | Previews without applying |
 | `fresh` | boolean | `false` | Recovery mode: ignores `lastPromotedCommit` and imports everything in the commit. **Restore from Main** uses it |
@@ -154,6 +155,22 @@ An incremental import removes a channel, library or group that Git no longer has
 The import does not remove a deployed channel. It adds a warning that names it, and later imports do not try again.
 
 The import also removes nothing of a type if it cannot read a changed artefact of that type from Git. For libraries and groups, it then imports none of that type either.
+
+### How an import finds local edits
+
+With `overwrite` set to `false`, the import replaces or removes a channel only if its content on the target is the same as one of these:
+
+- the version in the commit to import
+- the version in the last commit that imported cleanly
+- the version in a later commit whose import had errors
+
+The comparison ignores the revision number, because each server counts its own. It also ignores the metadata and tags, and the counter that OIE uses to number new connectors.
+
+If the channel matches none of them, the import leaves it alone and reports an error. This also happens to a channel that nobody edited if the target has no record of importing it, such as after you save the settings panel or use `channelIds`. To accept the version in Git, send `overwrite` as `true`.
+
+**The check covers one server.** If several OIE servers share a database, an edit saved on another one during the import can still be lost. The same applies to an edit that a read-only database replica does not show yet.
+
+### When the configuration map imports
 
 The configuration map imports only when something else changed too. If its merge fails, the promotion fails.
 

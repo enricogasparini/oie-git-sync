@@ -48,8 +48,8 @@ The `<warnings>` element names two kinds of problem, and neither makes a promoti
 
 Check what `overwrite` and `deploy` do before you send the request:
 
-- **`overwrite` is `true` if you leave it out.** Setting it to `false` does not protect channels, so the import still replaces channel edits made on the target. With `false`, it also fails for any changed library, code template or channel group whose revision number differs on the target, even if nobody edited it there.
-- **`deploy` set to `true` does not wait for a clean import.** The target deploys the channels that imported, even if another part of the import failed.
+- **`overwrite` is `true` if you leave it out.** With `false`, the import keeps any channel that may have local edits and reports an error for it. The [reference](reference.md#how-an-import-finds-local-edits) says how it decides. It also fails for any changed library, code template or channel group whose revision number differs on the target, even if nobody edited it there.
+- **`deploy` set to `true` needs a clean import.** If any part of the import fails, the target deploys no channel and a warning says so. The channels that imported stay on the target, so [fix the errors and send the same request again](#check-the-result) to deploy them all. Warnings alone do not stop deployment.
 
 This call imports the changes and deploys the channels:
 
@@ -72,7 +72,7 @@ The endpoint also accepts the fully qualified element name, `<com.mirth.connect.
 
 Look for `<success>true</success>` in the response, because a promotion that reports errors can still return HTTP 200. Both examples below do this.
 
-After an error, fix the cause with the help of [Troubleshooting](troubleshooting.md#imports-and-promotions), then promote again. The target remembers the last commit that imported cleanly, so the next run retries the failed artefacts.
+After an error, fix the cause with the help of [Troubleshooting](troubleshooting.md#imports-and-promotions), then promote again. The target remembers the last commit that imported cleanly, so the next run retries the failed artefacts. It also imports again, and deploys if you ask it to, the channels that imported the first time.
 
 ## Example: GitHub Actions
 
