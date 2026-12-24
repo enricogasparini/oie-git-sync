@@ -14,19 +14,26 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.atMost;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doCallRealMethod;
+import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import com.mirth.connect.donkey.model.channel.DeployedState;
 import com.mirth.connect.model.Channel;
+import com.mirth.connect.model.ChannelDependency;
 import com.mirth.connect.model.ChannelGroup;
 import com.mirth.connect.model.ChannelMetadata;
 import com.mirth.connect.model.Connector;
 import com.mirth.connect.model.Filter;
 import com.mirth.connect.model.ServerEventContext;
+import com.mirth.connect.model.ServerSettings;
 import com.mirth.connect.model.Transformer;
 import com.mirth.connect.model.User;
 import com.mirth.connect.model.codetemplates.CodeTemplate;
@@ -35,9 +42,11 @@ import com.mirth.connect.model.codetemplates.CodeTemplateLibrary;
 import com.mirth.connect.model.codetemplates.CodeTemplateProperties.CodeTemplateType;
 import com.mirth.connect.model.converters.ObjectXMLSerializer;
 import com.mirth.connect.plugins.CodeTemplateServerPlugin;
+import com.mirth.connect.plugins.gitsync.SimulatedEngine.Fault;
 import com.mirth.connect.plugins.gitsync.model.PromotionRequest;
 import com.mirth.connect.plugins.gitsync.model.PromotionResult;
 import com.mirth.connect.plugins.gitsync.model.SyncRecord;
+import com.mirth.connect.plugins.gitsync.model.SyncRecord.Action;
 import com.mirth.connect.server.channel.ChannelTaskHandler;
 import com.mirth.connect.server.controllers.ChannelController;
 import com.mirth.connect.server.controllers.ConfigurationController;
@@ -45,8 +54,10 @@ import com.mirth.connect.server.controllers.ControllerFactory;
 import com.mirth.connect.server.controllers.DefaultChannelController;
 import com.mirth.connect.server.controllers.DefaultCodeTemplateController;
 import com.mirth.connect.server.controllers.ExtensionController;
+import com.mirth.connect.server.util.ChannelDependencyServerUtil;
 import com.mirth.connect.server.util.DatabaseUtil;
 import com.mirth.connect.server.util.SqlConfig;
+import com.mirth.connect.util.ChannelDependencyUtil;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -72,6 +83,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -97,6 +109,8 @@ class EngineRoundTripTest {
     private Server current;
     private Server source;
     private Server target;
+    private SimulatedEngine engine;
+    private final Set<ChannelDependency> dependencies = new HashSet<>();
 
     /** One OIE server: its tables, its code template controller, its channels and its plugin. */
     private static final class Server {
@@ -168,6 +182,18 @@ class EngineRoundTripTest {
             return null;
         }).when(config).setChannelMetadata(any());
         when(config.getChannelTags()).thenAnswer(call -> new HashSet<>());
+        // The engine's class keeps the configuration controller of the first test for good.
+        MockedStatic<ChannelDependencyServerUtil> graph =
+                mockStatic(ChannelDependencyServerUtil.class);
+        mocks.add(graph);
+        graph.when(ChannelDependencyServerUtil::getDependencyGraph)
+                .thenAnswer(call -> ChannelDependencyUtil.getDependencyGraph(dependencies));
+        when(config.getServerSettings()).thenReturn(new ServerSettings());
+        mocks.add(mockStatic(com.mirth.connect.donkey.server.controllers.ChannelController.class,
+                Mockito.RETURNS_DEEP_STUBS));
+        engine = spy(new SimulatedEngine());
+        ControllerFactory controllers = ControllerFactory.getFactory();
+        doReturn(engine).when(controllers).createEngineController();
 
         MockedStatic<SqlConfig> sql = mockStatic(SqlConfig.class);
         mocks.add(sql);
@@ -505,8 +531,7 @@ class EngineRoundTripTest {
         merge(snapshot());
         assertClean(promote(true));
         changeMain(work -> FileUtils.deleteRecursively(work.resolve("channels/c1")));
-        when(ControllerFactory.getFactory().createEngineController().isDeployed("c1"))
-                .thenReturn(true);
+        engine.running.put("c1", mock(com.mirth.connect.donkey.server.channel.Channel.class));
 
         PromotionResult result = promote(true);
 
@@ -680,8 +705,7 @@ class EngineRoundTripTest {
         source.channels.get("c2").setDescription("new");
         merge(snapshot());
         changeMain(work -> FileUtils.deleteRecursively(work.resolve("channels/c1")));
-        when(ControllerFactory.getFactory().createEngineController().isDeployed("c1"))
-                .thenReturn(true);
+        engine.running.put("c1", mock(com.mirth.connect.donkey.server.channel.Channel.class));
 
         PromotionResult result = promoteAndDeploy(true);
 
@@ -809,14 +833,286 @@ class EngineRoundTripTest {
         assertTrue(saved.isSuccess());
         assertEquals(1, saved.getWarnings().size());
         assertTrue(saved.getWarnings().get(0).contains("c2, c3"));
-        assertEquals(2, promote(true, true).getRecords().size());
+        assertEquals(List.of(Action.DEPLOY, Action.DEPLOY), promote(true, true).getRecords()
+                .stream().map(SyncRecord::getAction).toList());
 
-        // The engine calls these hooks when a user deploys or deletes a channel.
-        target.plugin.deploy(channel("c2"), ALICE);
-        assertTrue(promote(true).getWarnings().get(1).contains("them: c3."));
-        target.plugin.remove(channel("c3"), ALICE);
+        engine.deployChannels(Set.of("c2"), ALICE, null, null);
+        assertTrue(promote(true).getWarnings().get(1).contains("version: c3."));
+        engine.undeploy("c3");
+        target.channelController.removeChannel(
+                target.channelController.getChannelById("c3"), ALICE);
         assertEquals(List.of("No changes detected since last promotion."),
                 promoteAndDeploy(true).getWarnings());
+    }
+
+    @Test
+    void aFailureAnywhereInADeploymentLeavesTheChannelWaiting() throws Exception {
+        for (Fault fault : Fault.values()) {
+            newVersionOfC1();
+            engine.faults.put("c1", fault);
+
+            PromotionResult failed = promoteAndDeploy(true);
+
+            assertErrorsName("c1", failed);
+            assertEquals(0, failed.getChannelsDeployed(), fault.name());
+            assertTrue(promote(true).getWarnings().get(1).contains("c1"), fault.name());
+
+            engine.faults.clear();
+            assertClean(promoteAndDeploy(true));
+            verifyDeployed("c1");
+            assertEquals(Set.of("c1", "c2"), engine.started().keySet());
+            assertEquals(List.of("No changes detected since last promotion."),
+                    promoteAndDeploy(true).getWarnings());
+        }
+    }
+
+    @Test
+    void channelsThatDependOnAFailedOneAreReportedAndDeployedLater() throws Exception {
+        newVersionOfC1();
+        saveRealChannel("c2", "return 1;");
+        saveRealChannel("c3", "return 1;");
+        merge(snapshot());
+        dependencies.add(new ChannelDependency("c2", "c1"));
+        dependencies.add(new ChannelDependency("c3", "c2"));
+        engine.faults.put("c1", Fault.DEPLOY_SCRIPT);
+
+        PromotionResult failed = promoteAndDeploy(true);
+
+        assertErrorsName("c1: script error", failed);
+        assertErrorsName("channel c2", failed);
+        assertErrorsName("channel c3", failed);
+        assertEquals(0, failed.getChannelsDeployed());
+        assertEquals(Map.of(), engine.started());
+
+        engine.faults.clear();
+        PromotionResult retry = promoteAndDeploy(true);
+        assertClean(retry);
+        assertEquals(3, retry.getChannelsDeployed());
+        assertEquals(Set.of("c1", "c2", "c3"), engine.started().keySet());
+    }
+
+    @Test
+    void aFailedDeploymentStillNamesTheOtherChannelsThatWait() throws Exception {
+        useRealChannelControllers();
+        saveRealChannel("c1", "return 1;");
+        saveRealChannel("c2", "return 1;");
+        merge(snapshot());
+        engine.faults.put("c1", Fault.START);
+        engine.faults.put("c2", Fault.START);
+        assertFalse(promoteAndDeploy(true).isSuccess());
+
+        PromotionResult failed = promoteAndDeploy(true, "c1");
+
+        assertErrorsName("c1: port in use", failed);
+        assertEquals(1, failed.getWarnings().size());
+        assertTrue(failed.getWarnings().get(0).contains("version: c2."));
+    }
+
+    @Test
+    void theRetryOfADeploymentKeepsAFixMadeOnTheTarget() throws Exception {
+        for (boolean overwrite : List.of(true, false)) {
+            newVersionOfC1();
+            engine.faults.put("c1", Fault.START);
+            assertErrorsName("port in use", promoteAndDeploy(true));
+            saveRealChannel(target, "c1", "return 'fixed';");
+            engine.faults.clear();
+
+            PromotionResult retry = promoteAndDeploy(overwrite);
+
+            assertClean(retry);
+            assertEquals(0, retry.getChannelsImported());
+            assertEquals(1, retry.getChannelsDeployed());
+            assertEquals("return 'fixed';", script("c1"));
+            assertEquals(target.channelRows.get("c1")[0], engine.started().get("c1"));
+
+            // A later version in Git replaces the fix, but only if the request allows it.
+            saveRealChannel("c1", "return 2;");
+            merge(snapshot());
+            assertErrorsName("may have local edits", promoteAndDeploy(false));
+            assertClean(promoteAndDeploy(true));
+            assertEquals("return 2;", script("c1"));
+        }
+    }
+
+    @Test
+    void theRetryOfADeploymentImportsWhatGitChangedSince() throws Exception {
+        newVersionOfC1();
+        engine.faults.put("c1", Fault.START);
+        assertErrorsName("port in use", promoteAndDeploy(true));
+        engine.faults.clear();
+        saveRealChannel("c1", "return 2;");
+        merge(snapshot());
+
+        assertClean(promoteAndDeploy(true));
+
+        assertEquals("return 2;", script("c1"));
+        assertEquals(target.channelRows.get("c1")[0], engine.started().get("c1"));
+    }
+
+    @Test
+    void theRetryAfterAnErrorElsewhereKeepsAFixButRestoresADeletedChannel() throws Exception {
+        newVersionOfC1();
+        saveRealChannel("c2", "return 1;");
+        merge(snapshot());
+        damageALibrary();
+        assertFalse(promoteAndDeploy(true).isSuccess());
+        saveRealChannel(target, "c1", "return 'fixed';");
+        engine.undeploy("c2");
+        target.channelRows.remove("c2");
+        repairTheLibrary();
+
+        assertClean(promoteAndDeploy(true));
+
+        assertEquals("return 'fixed';", script("c1"));
+        assertEquals("return 1;", script("c2"));
+        assertEquals(Set.of("c1", "c2"), engine.started().keySet());
+    }
+
+    @Test
+    void theSavesOfAnImportDoNotGrowWithItsChannels() throws Exception {
+        useRealChannelControllers();
+        for (int i = 0; i < 20; i++) {
+            saveRealChannel("c" + i, "return " + i + ";");
+        }
+        merge(snapshot());
+        damageALibrary();
+        assertFalse(promoteAndDeploy(true).isSuccess());
+        repairTheLibrary();
+        Mockito.clearInvocations(extensions);
+        Properties settings = new Properties();
+        settings.putAll(properties());
+
+        PromotionResult result = promoteAndDeploy(true);
+
+        assertEquals(20, result.getChannelsDeployed());
+        verify(extensions, never()).setPluginProperties(any(), any());
+        // A whole rewrite deletes the settings first, so an import writes its own two values only.
+        var written = ArgumentCaptor.forClass(Properties.class);
+        verify(extensions, atMost(4)).setPluginProperties(any(), written.capture(), eq(true));
+        for (Properties values : written.getAllValues()) {
+            assertEquals(1, values.size());
+            assertTrue(Set.of(GitSyncProperties.LAST_PROMOTED_COMMIT,
+                    GitSyncProperties.UNFINISHED_IMPORTS)
+                    .containsAll(values.keySet()));
+        }
+    }
+
+    @Test
+    void theDeploymentOfAnOlderRevisionLeavesTheChannelWaiting() throws Exception {
+        newVersionOfC1();
+        damageALibrary();
+        assertFalse(promoteAndDeploy(true).isSuccess());
+
+        // The old revision of c1 is still running.
+        assertEquals(Set.of("c1", "c2"), engine.started().keySet());
+        repairTheLibrary();
+        assertTrue(promote(true).getWarnings().get(0).contains("version: c1."));
+        engine.deployChannels(Set.of("c1"), ALICE, null, null);
+        assertEquals(1, promote(true).getWarnings().size());
+        assertNull(property(GitSyncProperties.UNFINISHED_IMPORTS));
+    }
+
+    @Test
+    void aDisabledChannelIsReportedOnceAndNotCountedAsDeployed() throws Exception {
+        newVersionOfC1();
+        ChannelMetadata metadata = new ChannelMetadata();
+        metadata.setEnabled(false);
+        target.channelMetadata.put("c1", metadata);
+
+        PromotionResult result = promoteAndDeploy(true);
+
+        assertTrue(result.isSuccess());
+        assertEquals(0, result.getChannelsDeployed());
+        assertEquals(1, result.getWarnings().size());
+        assertTrue(result.getWarnings().get(0).contains("c1 ('name c1') is disabled"));
+        assertEquals(List.of("No changes detected since last promotion."),
+                promoteAndDeploy(true).getWarnings());
+    }
+
+    @Test
+    void aChannelThatStartsStoppedOrPausedCountsAsDeployed() throws Exception {
+        for (DeployedState initial : List.of(DeployedState.STOPPED, DeployedState.PAUSED)) {
+            newVersionOfC1();
+            changeMain(work -> {
+                Path file = work.resolve("channels/c1/channel.xml");
+                Files.writeString(file, Files.readString(file).replace(
+                        "<initialState>STARTED<", "<initialState>" + initial.name() + "<"));
+            });
+
+            PromotionResult result = promoteAndDeploy(true);
+
+            assertClean(result);
+            assertEquals(1, result.getChannelsDeployed());
+            assertEquals(initial, engine.running.get("c1").getCurrentState());
+        }
+    }
+
+    @Test
+    void aChannelUndeployedAfterAGoodDeploymentDoesNotComeBack() throws Exception {
+        newVersionOfC1();
+        assertClean(promoteAndDeploy(true));
+        engine.undeploy("c1");
+
+        assertEquals(List.of("No changes detected since last promotion."),
+                promoteAndDeploy(true).getWarnings());
+        assertEquals(Set.of("c2"), engine.started().keySet());
+    }
+
+    @Test
+    void aWaitingChannelThatSomeoneStoppedIsReported() throws Exception {
+        newVersionOfC1();
+        engine.faults.put("c1", Fault.DEPLOY_SCRIPT);
+        assertFalse(promoteAndDeploy(true).isSuccess());
+        engine.faults.clear();
+        engine.deployChannels(Set.of("c1"), ALICE, null, null);
+        engine.setState("c1", DeployedState.STOPPED);
+        assertTrue(promote(true).getWarnings().get(1).contains("c1"));
+
+        // Only a channel that started can be paused, if its settings do not ask for it.
+        engine.setState("c1", DeployedState.PAUSED);
+        assertEquals(1, promote(true).getWarnings().size());
+    }
+
+    @Test
+    void anImportAndASettingsSaveNeverPutBackWhatTheOtherChanged() throws Exception {
+        use(target);
+        Properties changed = new Properties();
+        changed.putAll(properties());
+        changed.setProperty(GitSyncProperties.ENABLED, "false");
+        changed.setProperty(GitSyncProperties.ENVIRONMENT_NAME, "new");
+        String commit = "1".repeat(40);
+        var outcome = new ImportState.Outcome(commit, true, false, Map.of(), Set.of(), Set.of());
+        var field = GitSyncPlugin.class.getDeclaredField("importState");
+        field.setAccessible(true);
+        ImportState.Store store = (ImportState.Store) field.get(target.plugin);
+        Thread save = new Thread(() -> target.plugin.update(changed));
+        store.update(state -> {
+            startAndWait(save);
+            state.imported(outcome);
+        });
+        save.join();
+        assertEquals("new", property(GitSyncProperties.ENVIRONMENT_NAME));
+
+        Thread record = new Thread(() -> store.update(state -> state.imported(outcome)));
+        List<Boolean> waited = new ArrayList<>();
+        doAnswer(call -> {
+            startAndWait(record);
+            waited.add(record.isAlive());
+            return null;
+        }).when(extensions).setPluginProperties(any(), any());
+        target.plugin.update(changed);
+        record.join();
+        assertEquals(List.of(true), waited);
+        assertEquals(commit, lastPromoted());
+    }
+
+    private static void startAndWait(Thread thread) {
+        thread.start();
+        try {
+            thread.join(300);
+        } catch (InterruptedException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     @Test
@@ -845,10 +1141,10 @@ class EngineRoundTripTest {
 
     @Test
     void aFailedOrInterruptedDeploymentIsTriedAgain() throws Exception {
-        source.channels.put("c1", channel("c1"));
-        source.channels.put("c2", channel("c2"));
+        useRealChannelControllers();
+        saveRealChannel("c1", "return 1;");
+        saveRealChannel("c2", "return 2;");
         merge(snapshot());
-        var engine = ControllerFactory.getFactory().createEngineController();
         List<Runnable> faults = List.of(
                 () -> { throw new IllegalStateException("engine busy"); },
                 () -> { throw new OutOfMemoryError("stop"); });
@@ -866,18 +1162,15 @@ class EngineRoundTripTest {
         }
         doAnswer(call -> {
             ChannelTaskHandler handler = call.getArgument(2);
-            handler.taskErrored("c1", null, new Exception("port in use"));
-            handler.taskCancelled("c3", null, null);
+            handler.taskCancelled("c1", null, null);
             return null;
         }).when(engine).deployChannels(any(), any(), any(), any());
-        PromotionResult one = promoteAndDeploy(true);
-        assertErrorsName("c1: port in use", one);
-        assertEquals(1, one.getChannelsDeployed());
-        doAnswer(call -> null).when(engine).deployChannels(any(), any(), any(), any());
+        assertErrorsName("c1: cancelled", promoteAndDeploy(true));
+        doCallRealMethod().when(engine).deployChannels(any(), any(), any(), any());
 
         assertClean(promoteAndDeploy(true));
 
-        verifyDeployed("c1");
+        assertEquals(Set.of("c1", "c2"), engine.started().keySet());
     }
 
     @Test
@@ -891,14 +1184,13 @@ class EngineRoundTripTest {
         damageALibrary();
         assertFalse(promote(false).isSuccess());
         saveRealChannel(target, "c1", "return 1;");
-        repairTheLibrary();
+        saveRealChannel("c1", "return 3;");
+        merge(snapshot());
 
         assertErrorsName("may have local edits", promote(false));
 
         // The version of the last import counts as unedited, even if someone put it back by hand.
         saveRealChannel(target, "c1", "return 2;");
-        saveRealChannel("c1", "return 3;");
-        merge(snapshot());
         assertClean(promote(false));
         assertEquals("return 3;", script("c1"));
     }
@@ -1117,6 +1409,8 @@ class EngineRoundTripTest {
             when(ControllerFactory.getFactory().createChannelController())
                     .thenReturn(server.channelController);
         }
+        engine.use(server.channelController != null ? server.channelController
+                : channelController, server.plugin);
         when(ControllerFactory.getFactory().createCodeTemplateController())
                 .thenReturn(server.controller);
         Map<String, CodeTemplateServerPlugin> hooks = Map.of("gitsync", server.plugin);
@@ -1286,6 +1580,24 @@ class EngineRoundTripTest {
         assertErrorsName("c1", refused);
         verifyNothingDeployed(refused);
         assertEquals("return 1;", script("c2"));
+    }
+
+    /** Deploys c1 and c2 on the target, and then puts a new version of c1 in Git. */
+    private void newVersionOfC1() throws Exception {
+        useRealChannelControllers();
+        source.channelRows.clear();
+        target.channelRows.clear();
+        engine.running.clear();
+        saveRealChannel("c1", "return 0;");
+        saveRealChannel("c2", "return 0;");
+        merge(snapshot());
+        use(target);
+        PromotionRequest first = new PromotionRequest();
+        first.setFresh(true);
+        first.setDeploy(true);
+        assertClean(target.plugin.promote(first));
+        saveRealChannel("c1", "return 1;");
+        merge(snapshot());
     }
 
     private PromotionResult promoteAndDeploy(boolean overwrite, String... ids) throws Exception {

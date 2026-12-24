@@ -24,9 +24,9 @@ import org.eclipse.jgit.lib.ObjectId;
  * What this server has imported from Git, and what it still has to finish.
  *
  * <p>The server matches the last clean commit, except for the artefacts listed here. An artefact is
- * on the list if an import that included it had an error, or if it is a channel that an import
- * saved but did not deploy. Only an import or a deployment of that artefact takes it off again, so
- * an import of something else never loses it.
+ * on the list if an import that included it had an error, or if it is a channel that waits for the
+ * deployment that an import asked for. Only an import of that artefact takes it off again, or for a
+ * channel also a check that the engine runs it, so an import of something else never loses it.
  */
 final class ImportState {
 
@@ -60,7 +60,13 @@ final class ImportState {
     /** The commit that the server's copy of the channel came from, or an empty string. */
     private String commit = "";
 
+    /** The last import that included the artefact had an error, there or elsewhere. */
     private boolean retry;
+
+    /** That import saved the channel, so the server's copy came from the commit above. */
+    private boolean saved;
+
+    /** The channel waits for deployment. */
     private boolean deploy;
   }
 
@@ -86,6 +92,7 @@ final class ImportState {
         Entry entry = new Entry();
         entry.commit = parts[2];
         entry.retry = parts[3].contains("r");
+        entry.saved = parts[3].contains("s");
         entry.deploy = parts[3].contains("d");
         state
             .unfinished
@@ -115,6 +122,7 @@ final class ImportState {
                             + entry.commit
                             + ":"
                             + (entry.retry ? "r" : "")
+                            + (entry.saved ? "s" : "")
                             + (entry.deploy ? "d" : ""))));
     if (items.isEmpty()) {
       properties.remove(GitSyncProperties.UNFINISHED_IMPORTS);
@@ -152,7 +160,21 @@ final class ImportState {
     return ids;
   }
 
-  /** Returns the channels that an import saved and should have deployed, but did not. */
+  /** Returns the commit of each listed channel that the last import of it saved. */
+  Map<String, String> savedCopies() {
+    Map<String, String> commits = new TreeMap<>();
+    unfinished
+        .get(Kind.CHANNEL)
+        .forEach(
+            (id, entry) -> {
+              if (entry.saved && ObjectId.isId(entry.commit)) {
+                commits.put(id, entry.commit);
+              }
+            });
+    return commits;
+  }
+
+  /** Returns the channels that an import saved to deploy, and that nobody has seen running. */
   Set<String> toDeploy() {
     Set<String> ids = new HashSet<>();
     unfinished
@@ -184,13 +206,13 @@ final class ImportState {
     // may go back to the version of the last clean import, which no comparison would then show.
     entry.retry = !outcome.clean();
     if (kind == Kind.CHANNEL) {
-      boolean saved = outcome.savedChannels().contains(id);
-      if (saved) {
+      entry.saved = outcome.savedChannels().contains(id);
+      if (entry.saved) {
         entry.commit = outcome.commit();
       }
       if (outcome.notDeployable().contains(id)) {
         entry.deploy = false;
-      } else if (saved && outcome.deploy()) {
+      } else if (entry.saved && outcome.deploy()) {
         entry.deploy = true;
       }
     }

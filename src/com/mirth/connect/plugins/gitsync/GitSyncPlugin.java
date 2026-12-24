@@ -204,7 +204,19 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     }
 
     Properties sanitised = applyCredentialSavePolicy(properties);
-    currentProperties = sanitised;
+    // An import that is still running must not put the old settings back, in memory or stored.
+    synchronized (importState) {
+      currentProperties = sanitised;
+      // Persist the sanitised (encrypted credential, preserved-on-blank) properties back to OIE so
+      // the next read round-trips stable values.
+      try {
+        ControllerFactory.getFactory()
+            .createExtensionController()
+            .setPluginProperties(PLUGIN_POINT, sanitised);
+      } catch (Exception e) {
+        logger.warn("Failed to persist sanitised plugin properties", e);
+      }
+    }
     applyProperties(sanitised);
 
     if (enabled) {
@@ -215,16 +227,6 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
           logger.warn(LogSanitiser.clean(warning));
         }
       }
-    }
-
-    // Persist the sanitised (encrypted credential, preserved-on-blank) properties
-    // back to OIE so the next read round-trips stable values.
-    try {
-      ControllerFactory.getFactory()
-          .createExtensionController()
-          .setPluginProperties(PLUGIN_POINT, sanitised);
-    } catch (Exception e) {
-      logger.warn("Failed to persist sanitised plugin properties", e);
     }
 
     logger.info("Git Sync plugin configuration updated (enabled={})", enabled);
@@ -372,7 +374,6 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
 
   @Override
   public void remove(Channel channel, ServerEventContext context) {
-    noLongerWaitsForDeployment(channel.getId());
     if (!enabled || !syncChannels || SyncGuard.isSuppressed() || !isContributor()) {
       return;
     }
@@ -398,9 +399,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
   }
 
   @Override
-  public void deploy(Channel channel, ServerEventContext context) {
-    noLongerWaitsForDeployment(channel.getId());
-  }
+  public void deploy(Channel channel, ServerEventContext context) {}
 
   @Override
   public void deploy(ServerEventContext context) {}
@@ -1140,22 +1139,25 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
             return;
           }
           currentProperties = props;
+          // The list goes first: if the server stops in between, the next import does too much
+          // rather than too little.
+          persist(GitSyncProperties.UNFINISHED_IMPORTS, props);
+          persist(GitSyncProperties.LAST_PROMOTED_COMMIT, props);
+        }
+
+        /** Saves one value. The engine deletes all settings first if it saves the whole set. */
+        private void persist(String key, Properties props) {
+          Properties one = new Properties();
+          one.setProperty(key, props.getProperty(key, ""));
           try {
             ControllerFactory.getFactory()
                 .createExtensionController()
-                .setPluginProperties(PLUGIN_POINT, props);
+                .setPluginProperties(PLUGIN_POINT, one, true);
           } catch (Exception e) {
             logger.warn("Failed to persist what the import did", e);
           }
         }
       };
-
-  /** Takes a channel that someone deployed or deleted off the list of those left to deploy. */
-  private void noLongerWaitsForDeployment(String channelId) {
-    if (currentProperties != null && importState.load().toDeploy().contains(channelId)) {
-      importState.update(state -> state.deployed(List.of(channelId)));
-    }
-  }
 
   public List<SyncRecord> getSyncLog(int limit) {
     synchronized (syncLog) {
