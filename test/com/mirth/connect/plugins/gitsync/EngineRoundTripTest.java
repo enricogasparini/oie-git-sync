@@ -1032,6 +1032,69 @@ class EngineRoundTripTest {
         assertEquals(Set.of("c1"), target.channelRows.keySet());
     }
 
+    @Test
+    void aSettingsSaveIgnoresAnOldCopyOfTheImportState() throws Exception {
+        newVersionOfC1();
+        Properties before = new Properties();
+        before.putAll(properties());
+        engine.faults.put("c1", Fault.START);
+        assertFalse(promoteAndDeploy(true).isSuccess());
+        String unfinished = property(GitSyncProperties.UNFINISHED_IMPORTS);
+        before.setProperty(GitSyncProperties.UNFINISHED_IMPORTS, "");
+        before.setProperty(GitSyncProperties.ENVIRONMENT_NAME, "changed");
+
+        use(target);
+        target.plugin.update(before);
+
+        for (Properties held : List.of(properties(), target.settings)) {
+            assertEquals("changed", held.getProperty(GitSyncProperties.ENVIRONMENT_NAME));
+            assertEquals(unfinished, held.getProperty(GitSyncProperties.UNFINISHED_IMPORTS));
+            assertEquals(inGitHash("main"),
+                    held.getProperty(GitSyncProperties.LAST_PROMOTED_COMMIT));
+        }
+
+        engine.faults.clear();
+        assertTrue(promoteAndDeploy(true).isSuccess());
+        assertNull(property(GitSyncProperties.UNFINISHED_IMPORTS));
+        Properties old = new Properties();
+        old.putAll(properties());
+        old.setProperty(GitSyncProperties.UNFINISHED_IMPORTS, unfinished);
+        target.plugin.update(old);
+        assertNull(property(GitSyncProperties.UNFINISHED_IMPORTS));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aChannelDeletedDuringItsDeploymentIsNoFailure(boolean stillRuns) throws Exception {
+        newVersionOfC1();
+        assertTrue(promote(true).isSuccess());
+        engine.faults.put("c1", Fault.DEPLOY_SCRIPT);
+        PromotionRequest again = new PromotionRequest();
+        again.setFresh(true);
+        again.setDeploy(true);
+        use(target);
+        assertFalse(target.plugin.promote(again).isSuccess());
+        engine.faults.clear();
+        if (!stillRuns) {
+            engine.running.put("c1", engine.running.get("c2"));
+        }
+        doAnswer(call -> {
+            call.callRealMethod();
+            target.channelRows.remove("c1");
+            if (!stillRuns) {
+                engine.running.remove("c1");
+            }
+            return null;
+        }).when(engine).deployChannels(any(), any(), any(), any());
+
+        PromotionResult result = promoteAndDeploy(true);
+
+        assertClean(result);
+        assertEquals(stillRuns ? List.of("c1") : List.of(),
+                result.getRecords().stream().map(SyncRecord::getArtifactName).toList());
+        assertNull(property(GitSyncProperties.UNFINISHED_IMPORTS));
+    }
+
     /** Saves the settings as the panel does, which sends only the properties that it shows. */
     private void saveThePanel() throws Exception {
         use(target);
@@ -1607,7 +1670,9 @@ class EngineRoundTripTest {
         props.putAll(properties());
         props.setProperty(GitSyncProperties.UNFINISHED_IMPORTS,
                 "CHANNEL:c1:" + "1".repeat(40) + ":r");
-        target.plugin.update(props);
+        target.plugin.stop();
+        target.plugin.init(props);
+        target.plugin.start();
         saveRealChannel("c1", "return 2;");
         merge(snapshot());
 

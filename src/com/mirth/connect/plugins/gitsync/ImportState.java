@@ -4,6 +4,7 @@
 
 package com.mirth.connect.plugins.gitsync;
 
+import com.mirth.connect.server.controllers.ControllerFactory;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
@@ -273,6 +274,61 @@ final class ImportState {
     Entry entry = unfinished.get(kind).get(id);
     if (!entry.retry && !entry.deploy) {
       unfinished.get(kind).remove(id);
+    }
+  }
+
+  /**
+   * Saves the state in the plugin's properties.
+   *
+   * @return false if the server could not confirm that it stored it
+   */
+  static boolean persist(Properties props) {
+    // The list goes first: if the server stops in between, the next import does too much rather
+    // than too little.
+    persist(GitSyncProperties.UNFINISHED_IMPORTS, props);
+    persist(GitSyncProperties.LAST_PROMOTED_COMMIT, props);
+    return isStored(props);
+  }
+
+  /**
+   * Reads the state back, because the engine only logs a failed write. A read-only database replica
+   * can lag a little behind.
+   */
+  private static boolean isStored(Properties props) {
+    Set<String> keys =
+        Set.of(GitSyncProperties.UNFINISHED_IMPORTS, GitSyncProperties.LAST_PROMOTED_COMMIT);
+    try {
+      for (int attempt = 0; attempt < 3; attempt++) {
+        if (attempt > 0) {
+          Thread.sleep(200);
+        }
+        Properties found =
+            ControllerFactory.getFactory()
+                .createExtensionController()
+                .getPluginProperties(GitSyncServletInterface.PLUGIN_POINT, keys);
+        if (keys.stream()
+            .allMatch(key -> props.getProperty(key, "").equals(found.getProperty(key, "")))) {
+          return true;
+        }
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    } catch (Exception e) {
+      logger.warn("Could not read back what the import did", e);
+    }
+    return false;
+  }
+
+  /** Saves one value. The engine deletes all settings first if it saves the whole set. */
+  private static void persist(String key, Properties props) {
+    Properties one = new Properties();
+    one.setProperty(key, props.getProperty(key, ""));
+    try {
+      ControllerFactory.getFactory()
+          .createExtensionController()
+          .setPluginProperties(GitSyncServletInterface.PLUGIN_POINT, one, true);
+    } catch (Exception e) {
+      logger.warn("Failed to persist what the import did", e);
     }
   }
 }

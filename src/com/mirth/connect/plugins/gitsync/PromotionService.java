@@ -1297,17 +1297,15 @@ class PromotionService {
       finished.removeIf(id -> !engineController.isDeployed(id));
       ranBefore.removeAll(failures.keySet());
       ranBefore.removeAll(finished);
-      if (!ranBefore.isEmpty()) {
-        // The engine undeploys every channel first, and then skips a disabled one.
-        result.addWarning(
-            "The import undeployed these channels, because they are disabled or not valid on this"
-                + " server: "
-                + String.join(", ", ranBefore));
-      }
+      // Someone may delete a channel while the engine deploys it.
+      ChannelController channelController =
+          ControllerFactory.getFactory().createChannelController();
+      ranBefore.removeIf(id -> channelController.getChannelById(id) == null);
+      ImportWarnings.addUndeployed(ranBefore, result);
       for (String id : finished) {
         if (channels.savedEarlier.contains(id)) {
-          String name =
-              ControllerFactory.getFactory().createChannelController().getChannelById(id).getName();
+          Channel saved = channelController.getChannelById(id);
+          String name = saved == null ? id : saved.getName();
           result.addRecord(
               SyncRecord.success(
                   ArtifactType.CHANNEL, Action.DEPLOY, id, name, result.getCommitHash()));

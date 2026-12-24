@@ -28,9 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The response of an import now lists those channels in `keptChannelIds`. They do
   not stop the import of the other channels, or their deployment. A warning names
   any deployed channel that depends on a kept one.
-- Saving the settings no longer clears `lastPromotedCommit`, or the list of what
-  imports left unfinished. If the repository changes to one with another history,
-  the next import covers everything in it, removes nothing and gives a warning.
+- Saving the settings, in the panel or through the API, no longer changes
+  `lastPromotedCommit` or the list of what imports left unfinished. If the
+  repository changes to one with another history, the next import covers
+  everything in it, removes nothing and gives a warning.
 - An import with `channelIds` now remembers the changed channels that it left out,
   and names them in a warning. Before, later imports skipped those changes.
 - An import with `fresh`, such as **Restore from Main**, now names what Git deleted

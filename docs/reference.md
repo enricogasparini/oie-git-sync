@@ -64,9 +64,9 @@ Set them through the standard OIE extension properties API:
 - `GET /api/extensions/Git%20Sync/properties`
 - `PUT /api/extensions/Git%20Sync/properties`
 
-**Each `PUT` replaces the whole set.** A property you leave out returns to its default, even with `mergeProperties=true`. The exceptions are the stored credential, `lastPromotedCommit` and `unfinishedImports`, which the plugin keeps.
+**Each `PUT` replaces the whole set.** A property you leave out returns to its default, even with `mergeProperties=true`. The exceptions are the stored credential, `lastPromotedCommit` and `unfinishedImports`, which the plugin keeps. It ignores any value that you send for the last two.
 
-Read the current properties, change what you need and send them back without those last two. An old copy of either would replace what an import recorded in the meantime.
+Read the current properties, change what you need and send them all back.
 
 ## Node roles
 

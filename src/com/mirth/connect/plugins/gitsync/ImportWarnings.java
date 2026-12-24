@@ -57,6 +57,16 @@ final class ImportWarnings {
     }
   }
 
+  /** The engine undeploys every channel first, and then skips a disabled one. */
+  static void addUndeployed(Set<String> channelIds, PromotionResult result) {
+    if (!channelIds.isEmpty()) {
+      result.addWarning(
+          "The import undeployed these channels, because they are disabled or not valid on this"
+              + " server: "
+              + String.join(", ", channelIds));
+    }
+  }
+
   static void addOtherRepository(String known, Set<String> dropped, PromotionResult result) {
     result.addWarning(
         "This server last imported commit "

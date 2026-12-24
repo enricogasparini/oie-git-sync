@@ -233,12 +233,17 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     logger.info("Git Sync plugin configuration updated (enabled={})", enabled);
   }
 
-  /** Carries over what the imports recorded, which the settings panel does not send. */
+  /** Keeps what the imports recorded. A client may send an old copy of it, or none. */
   private void keepImportState(Properties incoming) {
+    if (currentProperties == null) {
+      return;
+    }
     for (String key :
         List.of(GitSyncProperties.LAST_PROMOTED_COMMIT, GitSyncProperties.UNFINISHED_IMPORTS)) {
-      String held = currentProperties == null ? null : currentProperties.getProperty(key);
-      if (held != null && !incoming.containsKey(key)) {
+      String held = currentProperties.getProperty(key);
+      if (held == null) {
+        incoming.remove(key);
+      } else {
         incoming.setProperty(key, held);
       }
     }
@@ -1156,54 +1161,8 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
             return true;
           }
           currentProperties = props;
-          // The list goes first: if the server stops in between, the next import does too much
-          // rather than too little.
-          persist(GitSyncProperties.UNFINISHED_IMPORTS, props);
-          persist(GitSyncProperties.LAST_PROMOTED_COMMIT, props);
-          stored = isStored(props);
+          stored = ImportState.persist(props);
           return stored;
-        }
-
-        /**
-         * Reads the state back, because the engine only logs a failed write. A read-only database
-         * replica can lag a little behind.
-         */
-        private boolean isStored(Properties props) {
-          Set<String> keys =
-              Set.of(GitSyncProperties.UNFINISHED_IMPORTS, GitSyncProperties.LAST_PROMOTED_COMMIT);
-          try {
-            for (int attempt = 0; attempt < 3; attempt++) {
-              if (attempt > 0) {
-                Thread.sleep(200);
-              }
-              Properties found =
-                  ControllerFactory.getFactory()
-                      .createExtensionController()
-                      .getPluginProperties(PLUGIN_POINT, keys);
-              if (keys.stream()
-                  .allMatch(key -> props.getProperty(key, "").equals(found.getProperty(key, "")))) {
-                return true;
-              }
-            }
-          } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-          } catch (Exception e) {
-            logger.warn("Could not read back what the import did", e);
-          }
-          return false;
-        }
-
-        /** Saves one value. The engine deletes all settings first if it saves the whole set. */
-        private void persist(String key, Properties props) {
-          Properties one = new Properties();
-          one.setProperty(key, props.getProperty(key, ""));
-          try {
-            ControllerFactory.getFactory()
-                .createExtensionController()
-                .setPluginProperties(PLUGIN_POINT, one, true);
-          } catch (Exception e) {
-            logger.warn("Failed to persist what the import did", e);
-          }
         }
       };
 
