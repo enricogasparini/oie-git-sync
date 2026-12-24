@@ -116,7 +116,7 @@ Snapshots ignore the pattern. Every server that takes one on the same day uses t
 
 ## Export everything
 
-Click **Snapshot to Git** to fill a new Git repository, or to capture the current state of OIE. The base branch must already have a commit, such as one that adds a README. The export goes to `gitsync/fullsync/{date}`.
+Click **Snapshot to Git** to fill a new Git repository, or to capture the current state of OIE. The export goes to `gitsync/fullsync/{date}`. If the repository has no commits, the plugin first adds an empty one to the base branch.
 
 A snapshot also removes from that branch any channel, library, group or script that OIE no longer has. If any artefact fails to export, the snapshot commits nothing and the error names each one.
 

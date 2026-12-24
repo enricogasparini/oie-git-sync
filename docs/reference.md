@@ -15,7 +15,7 @@ This page lists the facts about the plugin for the Open Integration Engine (OIE)
 | Node Role | `nodeRole` | `BOTH`. The plugin refuses a save with any role other than `CONTRIBUTOR`, `RECEIVER` or `BOTH` |
 | Environment Name | `environmentName` | `dev` |
 | Local Repo Path | `repoPath` | `appdata/git-sync-repo` |
-| Remote URL | `remoteUrl` | Blank, which keeps the repository local. A new local repository needs a first commit before the plugin can commit to it. Do not put a user name or token in the URL |
+| Remote URL | `remoteUrl` | Blank, which keeps the repository local. Do not put a user name or token in the URL |
 | Base Branch | `branch` | `main` |
 | Push to remote after each commit | `pushEnabled` | `true` |
 | Authentication Type | `credentialType` | `NONE` |

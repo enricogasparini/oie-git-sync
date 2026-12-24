@@ -43,12 +43,15 @@ Find the message or state you see in the first column. The messages come from Gi
 | `could not be undone` | The push failed and its commit is still on the local branch. The next commit to that branch publishes it, **even if you discard the pending changes** |
 | `is damaged` | Git data is missing from the local branch. **First copy the local clone**, because commits made with push off may exist only on that branch. Then run the `git update-ref -d` command from the message, which deletes the branch, and commit again |
 | `has commits that it has no record of on the remote` | The local clone may have commits that were never pushed, and the message names their branches. [Check each branch](using-git-sync.md#find-commits-that-were-never-pushed), then push or delete it |
+| `Git cannot hold branch` | Git cannot have both a branch `work` and a branch `work/alice`. Change **Branch Pattern**, or merge and delete the other branch if it is on the remote. If it exists only in the local clone, run the `git branch -m` command from the message there. Then commit again |
+| `The remote has no commits` | Push is off and the remote repository is empty. Turn push on, or add a first commit to the base branch yourself |
 | `Cannot commit to the base branch` | Push is off and the branch pattern gives the base branch. Change the pattern or turn push on |
 | `Cannot commit code template library` and `could not load it in full` | The message gives the reason. If it says that the server returned an older version, a database replica may lag behind, so wait and commit again. If it says `or the server could not load it`, see that row below before you save anything. For any other reason, check the server log first, then save the library again and retry, or discard your pending changes |
 | `has no code on this server, or the server could not load it` | A commit or snapshot found a template without code. **Check the server log before you save the library**, because saving it while OIE cannot read a template could drop that template from it. Fix what the log shows, or restore the code of the template, then try again |
 | `was saved during the commit` | Someone saved the library while the commit ran. Commit again |
 | `its pending copy is missing or incomplete` | The plugin's own copy of your change is gone, and the change stays pending. Edit and save the channel or library again, or click **Discard All**, which clears all your pending changes |
 | `Snapshot stopped, and nothing was committed` | The message names each artefact that the plugin could not export, with the reason. Fix those, then take the snapshot again |
+| `The server could not load` | OIE lists the channel, group or library with this ID but cannot read it, so a snapshot would drop it from Git. The server log says why. Correct it or delete it in OIE, or [exclude the channel](using-git-sync.md#exclude-channels-from-git), then take the snapshot again |
 
 ## Imports and promotions
 

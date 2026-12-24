@@ -99,6 +99,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A snapshot stops with an error that names each artefact it could not export,
   and commits nothing. Before, it left the artefact out, so the next import
   deleted it from the target.
+- A snapshot also stops if OIE lists a channel, channel group or library that it
+  cannot load. The error gives the ID.
 - A commit stops, and keeps the pending change, if the pending copy of a channel
   is missing or incomplete. Before, the plugin cleared the change. Save the
   channel again, or discard your pending changes.
@@ -122,6 +124,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   commit off the branch, and the plugin still cleared the pending changes.
 - A commit or snapshot that fails part-way no longer leaves files in the clone,
   where they blocked later commits and an import could read them.
+- A commit or snapshot now works in a repository that has no commits. The plugin
+  first adds an empty commit to the base branch.
+- If a branch such as `work/alice` stops Git from creating `work`, the error now
+  names both branches and says what to do.
 - A first clone now works after an earlier attempt failed and someone saved a
   channel.
 - After a server stopped during a commit, the plugin removes the lock that Git
