@@ -118,7 +118,7 @@ CONTAINER_KEYTOOL=/usr/lib/jvm/zulu17/bin/keytool
 # Extract the first SHA-256 fingerprint from keytool output, normalised to
 # uppercase colon-separated hex (e.g. 26:66:4C:...:78). Empty if none.
 extract_sha256() {
-  grep -oE 'SHA256: [0-9A-Fa-f:]+' | head -1 | sed 's/SHA256: //' | tr 'a-f' 'A-F'
+  { grep -oE 'SHA256: [0-9A-Fa-f:]+' || true; } | head -1 | sed 's/SHA256: //' | tr 'a-f' 'A-F'
 }
 
 # SHA-256 fingerprint of the current dev keystore's signing cert.
@@ -137,7 +137,7 @@ container_jar_signed_by() {  # container jarpath wantfp
 
 # SHA-256 fingerprint of an alias already in a local trust store. Empty if absent.
 truststore_alias_fp() {  # truststore alias
-  keytool -list -v -keystore "$1" -storepass changeit -alias "$2" 2>/dev/null \
+  { keytool -list -v -keystore "$1" -storepass changeit -alias "$2" 2>/dev/null || true; } \
     | extract_sha256
 }
 
@@ -166,6 +166,10 @@ if [[ "${SKIP_KEYSTORE:-}" != "1" ]]; then
   keytool -printcert -file "$CERT_FILE" | grep -E 'SHA256|Owner' | sed 's/^/    /'
 fi
 
+# Sections 2, 3 and 5 put their files here.
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+
 # -----------------------------------------------------------------------------
 # 2. Sign the ~223 OIE base + extension JARs inside each container.
 #    Required because self-built OIE (ant -DdisableSigning=true) ships every
@@ -176,8 +180,6 @@ if [[ "${SKIP_BASE_SIGNING:-}" != "1" ]]; then
   echo "=== 2. sign base OIE JARs in each container ==="
   echo "    note: JREs inside OIE containers don't ship jarsigner, so we tar"
   echo "          the JARs out to the host, sign them here, and tar them back."
-  STAGE="$(mktemp -d)"
-  trap 'rm -rf "$STAGE"' EXIT
   WANT_FP="$(keystore_cert_fp)"
   if [[ -z "$WANT_FP" ]]; then
     echo "    ERROR: could not read the keystore signing cert fingerprint."

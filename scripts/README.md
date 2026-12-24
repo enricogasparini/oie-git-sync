@@ -73,7 +73,7 @@ Set the variable to `1` to skip a step you already have in place.
 | Variable | Skips step |
 |---|---|
 | `SKIP_KEYSTORE` | 1 |
-| `SKIP_BASE_SIGNING` | 2, which an official OIE release does not need, because it already has signed JARs. Set `SKIP_REFLECTIONS` and `SKIP_TLS_TRUST` as well, or the script stops with an `unbound variable` error. If you need steps 3 or 5, leave step 2 on |
+| `SKIP_BASE_SIGNING` | 2, which an official OIE release does not need, because it already has signed JARs. |
 | `SKIP_REFLECTIONS` | 3 |
 | `SKIP_TRUST_CERT` | 4 |
 | `SKIP_TLS_TRUST` | 5 |
