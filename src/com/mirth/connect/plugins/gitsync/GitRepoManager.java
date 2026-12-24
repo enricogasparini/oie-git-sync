@@ -17,7 +17,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.locks.ReentrantLock;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.eclipse.jgit.api.AddCommand;
@@ -78,7 +77,7 @@ public class GitRepoManager {
    */
   private static final String START_KEY = "oieGitSyncStart";
 
-  private final ReentrantLock gitLock = new ReentrantLock(true);
+  private final CloneAwareLock gitLock = new CloneAwareLock();
   private final Path repoPath;
   private final CloneFolder folder;
 
@@ -98,7 +97,6 @@ public class GitRepoManager {
   private boolean remoteExpected;
   private int remoteTimeoutSeconds = GitSyncProperties.DEFAULT_REMOTE_TIMEOUT_SECONDS;
   private volatile boolean closed;
-  private volatile boolean cloning;
 
   public GitRepoManager(Path repoPath) {
     this.repoPath = repoPath;
@@ -1248,7 +1246,7 @@ public class GitRepoManager {
 
   private void cloneToStaging(String remoteUrl) throws GitAPIException, IOException {
     requireRemoteAllowed();
-    cloning = true;
+    gitLock.setCloning(true);
     logger.info("Cloning from {} to {}", sanitiseUrl(remoteUrl), repoPath);
     try {
       Git.cloneRepository()
@@ -1265,7 +1263,7 @@ public class GitRepoManager {
       folder.discardStaging();
       throw e;
     } finally {
-      cloning = false;
+      gitLock.setCloning(false);
     }
   }
 
@@ -1286,9 +1284,9 @@ public class GitRepoManager {
     return folder.hasRepository();
   }
 
-  /** Returns true while a clone runs. Does not wait for it, as the other getters do. */
-  public boolean isCloning() {
-    return cloning;
+  /** Runs the action under the lock and returns true, or returns false if a clone is running. */
+  boolean runUnlessCloning(Runnable action) throws InterruptedException {
+    return gitLock.runUnlessCloning(action);
   }
 
   public boolean isInitialised() {

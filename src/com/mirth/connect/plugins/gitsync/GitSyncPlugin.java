@@ -571,25 +571,14 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     status.setEnvironmentName(environmentName);
     status.setNodeRole(nodeRole.name());
     Thread firstClone = cloning;
-    status.setCloning(
-        repoManager != null && repoManager.isCloning()
-            || firstClone != null && firstClone.isAlive());
-    if (status.isCloning()) {
-      logger.debug("A clone is running, so the status leaves out the branches");
-    } else if (repoManager != null && repoManager.isInitialised()) {
-      status.setRepoInitialised(true);
-      try {
-        status.setBranch(repoManager.getCurrentBranch());
-      } catch (Exception e) {
-        logger.debug("Could not get current branch", e);
-      }
-      try {
-        status.setUnpushedBranches(repoManager.getUnpushedBranches());
-      } catch (Exception e) {
-        logger.warn("Could not look for commits that were never pushed", e);
-      }
-    } else {
-      status.setUnpushedBranches(new ArrayList<>());
+    GitRepoManager manager = repoManager;
+    try {
+      // While a clone runs, the status leaves out the branches.
+      status.setCloning(
+          firstClone != null && firstClone.isAlive()
+              || manager != null && !manager.runUnlessCloning(() -> describeRepository(manager)));
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
     }
 
     // Total pending changes across all users
@@ -605,6 +594,25 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       status.setRecentRecords(new ArrayList<>(syncLog));
     }
     return status;
+  }
+
+  /** Puts the state of the repository in the status. Runs under the repository lock. */
+  private void describeRepository(GitRepoManager manager) {
+    if (!manager.isInitialised()) {
+      status.setUnpushedBranches(new ArrayList<>());
+      return;
+    }
+    status.setRepoInitialised(true);
+    try {
+      status.setBranch(manager.getCurrentBranch());
+    } catch (Exception e) {
+      logger.debug("Could not get current branch", e);
+    }
+    try {
+      status.setUnpushedBranches(manager.getUnpushedBranches());
+    } catch (Exception e) {
+      logger.warn("Could not look for commits that were never pushed", e);
+    }
   }
 
   public GitSyncStatus triggerFullSync() throws Exception {

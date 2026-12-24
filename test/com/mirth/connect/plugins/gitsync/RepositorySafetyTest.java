@@ -15,12 +15,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.Mockito.RETURNS_DEEP_STUBS;
 import static org.mockito.Mockito.mockStatic;
 
+import com.mirth.connect.plugins.gitsync.model.GitSyncStatus;
 import com.mirth.connect.plugins.gitsync.model.PendingChange;
 import com.mirth.connect.server.controllers.ControllerFactory;
 
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.ServerSocket;
+import java.net.SocketTimeoutException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
@@ -29,6 +31,9 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.lib.PersonIdent;
@@ -644,23 +649,75 @@ class RepositorySafetyTest {
             plugin.init(settings);
             // A settings save clones in its own thread.
             for (boolean save : new boolean[] {false, true}) {
-                Thread cloning = new Thread(() -> plugin.getStatus());
-                if (save) {
-                    cloning = new Thread(() -> plugin.openRepository());
-                    cloning.start();
-                } else {
+                if (!save) {
                     plugin.start();
                 }
+                Thread cloning = new Thread(save ? plugin::openRepository : plugin::awaitClone);
+                cloning.start();
+                silent.setSoTimeout((int) SOON.toMillis());
                 try (var connection = silent.accept()) {
                     var status = assertTimeoutPreemptively(Duration.ofSeconds(2),
                             plugin::getStatus);
                     assertTrue(status.isCloning());
                     assertFalse(status.isRepoInitialised());
                 }
-                plugin.awaitClone();
-                cloning.join();
+                refuseUntilDone(silent, cloning);
                 assertFalse(plugin.getStatus().isCloning());
             }
+            plugin.stop();
+        }
+    }
+
+    /**
+     * Closes every connection until the clone gives up. The HTTP client connects again after a
+     * connection that closes, and the next clone must not be taken for that one.
+     */
+    private static void refuseUntilDone(ServerSocket host, Thread cloning) throws IOException {
+        host.setSoTimeout(100);
+        boolean running;
+        boolean connected;
+        do {
+            running = cloning.isAlive();
+            connected = true;
+            try {
+                host.accept().close();
+            } catch (SocketTimeoutException e) {
+                connected = false;
+            }
+        } while (running || connected);
+    }
+
+    @Test
+    void theStatusAnswersIfACloneStartsWhileItWaits() throws Exception {
+        try (ServerSocket silent = silentHost()) {
+            GitSyncPlugin plugin = new GitSyncPlugin();
+            plugin.init(settings(plugin));
+            var field = GitSyncPlugin.class.getDeclaredField("repoManager");
+            field.setAccessible(true);
+            GitRepoManager cloner = (GitRepoManager) field.get(plugin);
+            AtomicReference<GitSyncStatus> answer = new AtomicReference<>();
+            Thread request = new Thread(() -> answer.set(plugin.getStatus()));
+            CountDownLatch waiting = new CountDownLatch(1);
+            Thread cloning = new Thread(() -> assertThrows(IOException.class,
+                    () -> cloner.withRepoLock(() -> {
+                        request.start();
+                        while (request.getState() != Thread.State.TIMED_WAITING
+                                && request.getState() != Thread.State.WAITING) {
+                            Thread.onSpinWait();
+                        }
+                        waiting.countDown();
+                        cloner.init("http://127.0.0.1:" + silent.getLocalPort() + "/r.git");
+                        return null;
+                    })));
+            cloning.start();
+            assertTrue(waiting.await(SOON.toSeconds(), TimeUnit.SECONDS));
+            silent.setSoTimeout((int) SOON.toMillis());
+            try (var connection = silent.accept()) {
+                request.join(5000);
+                assertNotNull(answer.get(), "The status waited for the clone");
+                assertTrue(answer.get().isCloning());
+            }
+            refuseUntilDone(silent, cloning);
             plugin.stop();
         }
     }
