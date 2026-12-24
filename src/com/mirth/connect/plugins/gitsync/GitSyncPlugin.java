@@ -206,6 +206,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     Properties sanitised = applyCredentialSavePolicy(properties);
     // An import that is still running must not put the old settings back, in memory or stored.
     synchronized (importState) {
+      keepImportState(sanitised);
       currentProperties = sanitised;
       // Persist the sanitised (encrypted credential, preserved-on-blank) properties back to OIE so
       // the next read round-trips stable values.
@@ -230,6 +231,17 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     }
 
     logger.info("Git Sync plugin configuration updated (enabled={})", enabled);
+  }
+
+  /** Carries over what the imports recorded, which the settings panel does not send. */
+  private void keepImportState(Properties incoming) {
+    for (String key :
+        List.of(GitSyncProperties.LAST_PROMOTED_COMMIT, GitSyncProperties.UNFINISHED_IMPORTS)) {
+      String held = currentProperties == null ? null : currentProperties.getProperty(key);
+      if (held != null && !incoming.containsKey(key)) {
+        incoming.setProperty(key, held);
+      }
+    }
   }
 
   /**
@@ -1123,26 +1135,62 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
   /** Keeps the state of the imports in the plugin's properties. */
   private final ImportState.Store importState =
       new ImportState.Store() {
+        /**
+         * False after a write that did not reach the database, so that the next one tries again.
+         */
+        private boolean stored = true;
+
         @Override
         public synchronized ImportState load() {
           return ImportState.from(currentProperties);
         }
 
         @Override
-        public synchronized void update(Consumer<ImportState> change) {
+        public synchronized boolean update(Consumer<ImportState> change) {
           ImportState state = load();
           change.accept(state);
           Properties props = new Properties();
           props.putAll(currentProperties);
           state.writeTo(props);
-          if (props.equals(currentProperties)) {
-            return;
+          if (stored && props.equals(currentProperties)) {
+            return true;
           }
           currentProperties = props;
           // The list goes first: if the server stops in between, the next import does too much
           // rather than too little.
           persist(GitSyncProperties.UNFINISHED_IMPORTS, props);
           persist(GitSyncProperties.LAST_PROMOTED_COMMIT, props);
+          stored = isStored(props);
+          return stored;
+        }
+
+        /**
+         * Reads the state back, because the engine only logs a failed write. A read-only database
+         * replica can lag a little behind.
+         */
+        private boolean isStored(Properties props) {
+          Set<String> keys =
+              Set.of(GitSyncProperties.UNFINISHED_IMPORTS, GitSyncProperties.LAST_PROMOTED_COMMIT);
+          try {
+            for (int attempt = 0; attempt < 3; attempt++) {
+              if (attempt > 0) {
+                Thread.sleep(200);
+              }
+              Properties found =
+                  ControllerFactory.getFactory()
+                      .createExtensionController()
+                      .getPluginProperties(PLUGIN_POINT, keys);
+              if (keys.stream()
+                  .allMatch(key -> props.getProperty(key, "").equals(found.getProperty(key, "")))) {
+                return true;
+              }
+            }
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          } catch (Exception e) {
+            logger.warn("Could not read back what the import did", e);
+          }
+          return false;
         }
 
         /** Saves one value. The engine deletes all settings first if it saves the whole set. */

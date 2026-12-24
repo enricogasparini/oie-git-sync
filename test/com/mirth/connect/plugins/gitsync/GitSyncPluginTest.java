@@ -629,8 +629,9 @@ class GitSyncPluginTest {
                                 }
 
                                 @Override
-                                public void update(Consumer<ImportState> change) {
+                                public boolean update(Consumer<ImportState> change) {
                                     change.accept(load());
+                                    return true;
                                 }
                             });
                     assertTrue(result.isSuccess(), String.valueOf(result.getErrors()));

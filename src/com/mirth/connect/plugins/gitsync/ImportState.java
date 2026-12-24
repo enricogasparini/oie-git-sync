@@ -24,10 +24,10 @@ import org.eclipse.jgit.lib.ObjectId;
  * What this server has imported from Git, and what it still has to finish.
  *
  * <p>The server matches the last clean commit, except for the artefacts listed here. An artefact is
- * on the list if an import that included it failed or kept its local edits, or if it is a channel
- * that waits for the deployment that an import asked for. Only an import of that artefact takes it
- * off again, or for a channel also a check that the engine runs it, so an import of something else
- * never loses it.
+ * on the list if an import that included it failed or kept its local edits. A channel is also on it
+ * if an import left its change out, or if it waits for the deployment that an import asked for.
+ * Only an import of that artefact takes it off again, or for a channel also a check that the engine
+ * runs it, so an import of something else never loses it.
  */
 final class ImportState {
 
@@ -44,8 +44,12 @@ final class ImportState {
   interface Store {
     ImportState load();
 
-    /** Applies a change to the latest state, as one step, and saves it. */
-    void update(Consumer<ImportState> change);
+    /**
+     * Applies a change to the latest state, as one step, and saves it.
+     *
+     * @return false if the server could not confirm that it stored the new state
+     */
+    boolean update(Consumer<ImportState> change);
   }
 
   /** What one import did. It is clean if nothing failed, even if it kept channels with edits. */
@@ -56,7 +60,8 @@ final class ImportState {
       Map<Kind, Set<String>> covered,
       Set<String> savedChannels,
       Set<String> notDeployable,
-      Set<String> channelsToTryAgain) {}
+      Set<String> channelsToTryAgain,
+      Set<String> leftOutChannels) {}
 
   private static final class Entry {
     /** The commit that the server's copy of the channel came from, or an empty string. */
@@ -131,9 +136,25 @@ final class ImportState {
     } else {
       properties.setProperty(GitSyncProperties.UNFINISHED_IMPORTS, String.join(",", items));
     }
-    if (!lastCommit.isEmpty()) {
+    if (lastCommit.isEmpty()) {
+      properties.remove(GitSyncProperties.LAST_PROMOTED_COMMIT);
+    } else {
       properties.setProperty(GitSyncProperties.LAST_PROMOTED_COMMIT, lastCommit);
     }
+  }
+
+  /** Forgets everything, because the state belongs to another repository. */
+  void startOver() {
+    lastCommit = "";
+    unfinished.values().forEach(Map::clear);
+  }
+
+  /** Returns a commit that this server imported from, or null if it knows none. */
+  String anyCommit() {
+    if (!lastCommit.isEmpty()) {
+      return ObjectId.isId(lastCommit) ? lastCommit : null;
+    }
+    return savedCopies().values().stream().findFirst().orElse(null);
   }
 
   /** Returns the last commit that imported without a failure, or null. */
@@ -193,6 +214,10 @@ final class ImportState {
   /** Records an import, before its deployment starts. */
   void imported(Outcome outcome) {
     outcome.covered().forEach((kind, ids) -> ids.forEach(id -> record(kind, id, outcome)));
+    // The last commit moves past these changes, so only the list can bring them back.
+    for (String id : outcome.leftOutChannels()) {
+      unfinished.get(Kind.CHANNEL).computeIfAbsent(id, key -> newEntry(Kind.CHANNEL)).retry = true;
+    }
     if (outcome.clean()) {
       lastCommit = outcome.commit();
     }
@@ -201,8 +226,7 @@ final class ImportState {
   private void record(Kind kind, String id, Outcome outcome) {
     Entry entry = unfinished.get(kind).get(id);
     if (entry == null) {
-      entry = new Entry();
-      entry.commit = kind == Kind.CHANNEL ? lastCommit : "";
+      entry = newEntry(kind);
     }
     // After an error, every artefact of that import stays on the list, even if it was saved. Git
     // may go back to the version of the last clean import, which no comparison would then show.
@@ -221,6 +245,12 @@ final class ImportState {
     }
     unfinished.get(kind).put(id, entry);
     dropIfFinished(kind, id);
+  }
+
+  private Entry newEntry(Kind kind) {
+    Entry entry = new Entry();
+    entry.commit = kind == Kind.CHANNEL ? lastCommit : "";
+    return entry;
   }
 
   /** Records that channels no longer wait for deployment. */

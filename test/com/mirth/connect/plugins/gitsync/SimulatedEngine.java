@@ -78,6 +78,11 @@ class SimulatedEngine extends DonkeyEngineController {
     }
 
     @Override
+    public Set<String> getDeployedIds() {
+        return new HashSet<>(running.keySet());
+    }
+
+    @Override
     public Channel getDeployedChannel(String channelId) {
         return running.get(channelId);
     }

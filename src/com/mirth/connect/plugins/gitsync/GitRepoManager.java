@@ -37,6 +37,7 @@ import org.eclipse.jgit.lib.StoredConfig;
 import org.eclipse.jgit.revwalk.RevCommit;
 import org.eclipse.jgit.revwalk.RevTree;
 import org.eclipse.jgit.revwalk.RevWalk;
+import org.eclipse.jgit.revwalk.filter.RevFilter;
 import org.eclipse.jgit.transport.CredentialsProvider;
 import org.eclipse.jgit.transport.PushResult;
 import org.eclipse.jgit.transport.RemoteRefUpdate;
@@ -137,6 +138,24 @@ public class GitRepoManager {
       logger.info("Git repository ready at {}", repoPath);
     } catch (GitAPIException | java.net.URISyntaxException e) {
       throw new IOException("Failed to initialise Git repository at " + repoPath, e);
+    } finally {
+      gitLock.unlock();
+    }
+  }
+
+  /**
+   * Returns true if two commits have an ancestor in common. A commit of another repository has
+   * none, even if the clone still holds it, and neither has a commit that the clone does not hold.
+   */
+  boolean sharesHistory(String commit, String otherCommit) throws IOException {
+    gitLock.lock();
+    try (RevWalk walk = new RevWalk(git.getRepository())) {
+      walk.setRevFilter(RevFilter.MERGE_BASE);
+      walk.markStart(walk.parseCommit(ObjectId.fromString(commit)));
+      walk.markStart(walk.parseCommit(ObjectId.fromString(otherCommit)));
+      return walk.next() != null;
+    } catch (MissingObjectException e) {
+      return false;
     } finally {
       gitLock.unlock();
     }
