@@ -31,13 +31,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   recover. It never merges.
 - If someone rewrites, recreates or deletes a branch on the remote, the plugin
   no longer publishes the commits that they removed.
+- A branch that gets no commit, because the push failed or nothing changed, no
+  longer stays behind. It could publish old history from the base branch or from
+  a remote that you have since replaced.
+- Committing a code template library or channel now replaces its whole folder in
+  Git, so a template deleted from the library goes from Git too. If the pending
+  copy is missing or incomplete, the folder stays as it is.
+- In a clone with no remote, an import pinned to an older commit no longer drops
+  later commits from the base branch.
+- If the plugin stops while changing the remote URL, it finishes the change at
+  the next start.
 - An import after a failed push no longer moves the feature branch.
 - A channel or library saved again during a commit stays pending.
 - A new clone now uses the configured `remoteName`. Before, the first commits
   with a name other than `origin` did not reach the remote.
 - A `pushRetryCount` of 0 now means one attempt, not an error.
-- A damaged local branch now gives an error that names the branch and says how
-  to recover.
+- A damaged local branch now gives an error that names the branch, says how to
+  recover, and warns that commits made with push off may exist only there.
 
 ## [1.0.1] - 2026-06-12
 
