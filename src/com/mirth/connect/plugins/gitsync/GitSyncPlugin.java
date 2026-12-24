@@ -72,6 +72,11 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       "This server cannot read the stored Git credential, so the plugin did not contact the remote."
           + " Enter the credential again in Settings > Git Sync and save";
 
+  private static final int MAX_REMOTE_TIMEOUT_SECONDS = 3600;
+
+  /** How long a server that shuts down waits for a Git operation. */
+  private static final long STOP_WAIT_SECONDS = 5;
+
   private static GitSyncPlugin instance;
 
   // These fields are written by init()/update() and read by save/remove hooks and Jetty request
@@ -94,6 +99,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
   private volatile Set<String> ignoredChannelIds = Collections.emptySet();
 
   private volatile Properties currentProperties;
+  private volatile Thread cloning;
 
   public GitSyncPlugin() {
     instance = this;
@@ -178,9 +184,33 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       return;
     }
 
+    GitRepoManager manager = repoManager;
+    if (remoteUrl() == null || manager.hasClone()) {
+      open(manager);
+      return;
+    }
+    // The engine deploys its channels only after this method returns, so a slow Git host must not
+    // hold it up.
+    cloning = new Thread(() -> open(manager), "Git Sync first clone");
+    cloning.setDaemon(true);
+    cloning.start();
+    logger.info("Git Sync plugin is cloning the repository in the background");
+  }
+
+  /** Waits for a first clone that {@link #start()} left running. */
+  void awaitClone() {
     try {
-      String remoteUrl = currentProperties.getProperty(GitSyncProperties.REMOTE_URL, "");
-      repoManager.init(remoteUrl.isBlank() ? null : remoteUrl);
+      if (cloning != null) {
+        cloning.join();
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  private void open(GitRepoManager manager) {
+    try {
+      manager.init(remoteUrl());
       status.setRepoInitialised(true);
       loadIgnoreFile();
       logger.info("Git Sync plugin started");
@@ -191,10 +221,16 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     }
   }
 
+  /** Returns the remote URL, or null if there is none. */
+  private String remoteUrl() {
+    String url = currentProperties.getProperty(GitSyncProperties.REMOTE_URL, "");
+    return url.isBlank() ? null : url;
+  }
+
   @Override
   public void stop() {
-    if (repoManager != null) {
-      repoManager.close();
+    if (repoManager != null && !repoManager.shutDown(STOP_WAIT_SECONDS)) {
+      logger.warn("A Git operation is still running, so the plugin stopped without waiting for it");
     }
     logger.info("Git Sync plugin stopped");
   }
@@ -217,13 +253,14 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     synchronized (importState) {
       currentProperties = SettingsStore.save(currentProperties, properties);
     }
+    awaitClone();
     if (repoManager != null) {
       repoManager.close();
     }
     applyProperties(currentProperties);
 
     if (enabled) {
-      start();
+      open(repoManager);
       if (!couldPush && GitSyncProperties.pushes(currentProperties)) {
         String warning = getStatus().unpushedWarning();
         if (!warning.isEmpty()) {
@@ -761,8 +798,8 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
   }
 
   /**
-   * Nukes the local clone and re-clones from the remote. Also clears all per-user pending change
-   * directories.
+   * Clones again, then replaces the local clone. Also clears all per-user pending change
+   * directories. If the clone fails, everything stays as it was.
    */
   public void resetLocalRepo() throws Exception {
     if (!enabled) {
@@ -771,11 +808,11 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     if (repoManager == null) {
       throw new IllegalStateException("Repository manager not initialised");
     }
-    String remoteUrl = currentProperties.getProperty(GitSyncProperties.REMOTE_URL, "");
-    repoManager.resetLocalRepo(remoteUrl.isBlank() ? null : remoteUrl);
+    repoManager.resetLocalRepo(remoteUrl());
     // Pending tracker reads from the same repoPath - re-create it
     pendingTracker = new PendingChangeTracker(repoPath());
     status.setRepoInitialised(true);
+    loadIgnoreFile();
     logger.info("Local repo reset complete - re-cloned from remote");
   }
 
@@ -1169,6 +1206,16 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
             properties.getProperty(GitSyncProperties.PUSH_RETRY_DELAY_MS),
             GitSyncProperties.PUSH_RETRY_DELAY_MS,
             GitSyncProperties.DEFAULT_PUSH_RETRY_DELAY_MS));
+    long timeout =
+        parseLongOrDefault(
+            properties.getProperty(GitSyncProperties.REMOTE_TIMEOUT_SECONDS),
+            GitSyncProperties.REMOTE_TIMEOUT_SECONDS,
+            GitSyncProperties.DEFAULT_REMOTE_TIMEOUT_SECONDS);
+    // Git takes 0 as no limit.
+    repoManager.setRemoteTimeoutSeconds(
+        timeout < 1
+            ? GitSyncProperties.DEFAULT_REMOTE_TIMEOUT_SECONDS
+            : (int) Math.min(timeout, MAX_REMOTE_TIMEOUT_SECONDS));
     repoManager.setAuthorName(
         properties.getProperty(
             GitSyncProperties.COMMIT_AUTHOR_NAME, GitSyncProperties.DEFAULT_AUTHOR_NAME));

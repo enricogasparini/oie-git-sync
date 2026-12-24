@@ -47,6 +47,9 @@ final class SettingsStore {
     defaults.setProperty(
         GitSyncProperties.PUSH_RETRY_DELAY_MS,
         Long.toString(GitSyncProperties.DEFAULT_PUSH_RETRY_DELAY_MS));
+    defaults.setProperty(
+        GitSyncProperties.REMOTE_TIMEOUT_SECONDS,
+        Integer.toString(GitSyncProperties.DEFAULT_REMOTE_TIMEOUT_SECONDS));
     defaults.setProperty(GitSyncProperties.CREDENTIAL_TYPE, CredentialType.NONE.name());
     defaults.setProperty(GitSyncProperties.CREDENTIAL_USERNAME, "");
     defaults.setProperty(GitSyncProperties.CREDENTIAL_PASSWORD, "");

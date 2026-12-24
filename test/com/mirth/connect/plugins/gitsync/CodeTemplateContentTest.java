@@ -131,6 +131,7 @@ class CodeTemplateContentTest {
         props.setProperty(GitSyncProperties.PUSH_RETRY_COUNT, "1");
         plugin.init(props);
         plugin.start();
+        plugin.awaitClone();
     }
 
     @AfterEach

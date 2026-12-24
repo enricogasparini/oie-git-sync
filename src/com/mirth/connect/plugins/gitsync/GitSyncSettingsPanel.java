@@ -23,6 +23,7 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.swing.BorderFactory;
@@ -364,17 +365,31 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     runImport(false);
   }
 
+  /** Returns the text to confirm a reset. Names the commits that it would delete, if any. */
+  static String resetWarning(String unpushed) {
+    return "Reset Local Repo will:\n\n"
+        + "  1. Clone again from the configured remote\n"
+        + "  2. Replace the local clone with the new one\n"
+        + "  3. Discard ALL pending changes (across all users)\n\n"
+        + "Use this for recovery from stale refs, corrupt working tree, or other "
+        + "local-only Git problems. Anything not yet pushed to Git will be lost.\n"
+        + "If the clone fails, nothing changes.\n\n"
+        + (unpushed.isEmpty() ? "" : "Commits to push first, or lose:\n" + unpushed + "\n\n")
+        + "Continue?";
+  }
+
+  /** Returns what to tell the user after a commit, given the last commit before and after it. */
+  static String commitOutcome(String before, String after) {
+    return Objects.equals(before, after)
+        ? "Git already has these changes, so there was nothing to commit."
+        : "Committed to branch (commit: " + shortHash(after) + ")";
+  }
+
   public void doResetLocalRepo() {
     int response =
         JOptionPane.showConfirmDialog(
             parent,
-            "Reset Local Repo will:\n\n"
-                + "  1. Delete the local Git clone directory\n"
-                + "  2. Re-clone from the configured remote\n"
-                + "  3. Discard ALL pending changes (across all users)\n\n"
-                + "Use this for recovery from stale refs, corrupt working tree, or other "
-                + "local-only Git problems. Anything not yet pushed to Git will be lost.\n\n"
-                + "Continue?",
+            resetWarning(unpushedText.getText()),
             "Reset Local Repo",
             JOptionPane.YES_NO_OPTION,
             JOptionPane.WARNING_MESSAGE);
@@ -383,23 +398,30 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     }
 
     final String workingId = parent.startWorking("Resetting local repo...");
-    SwingWorker<Void, Void> worker =
-        new SwingWorker<Void, Void>() {
+    SwingWorker<Boolean, Void> worker =
+        new SwingWorker<Boolean, Void>() {
           @Override
-          public Void doInBackground() {
+          public Boolean doInBackground() {
             try {
               parent.mirthClient.getServlet(GitSyncServletInterface.class).resetLocalRepo();
+              return true;
             } catch (Exception e) {
               parent.alertThrowable(parent, e);
+              return false;
             }
-            return null;
           }
 
           @Override
           public void done() {
             parent.stopWorking(workingId);
-            parent.alertInformation(
-                parent, "Local repo has been reset and re-cloned from the remote.");
+            try {
+              if (get()) {
+                parent.alertInformation(
+                    parent, "Local repo has been reset and re-cloned from the remote.");
+              }
+            } catch (Exception e) {
+              parent.alertThrowable(parent, e);
+            }
             doRefresh();
           }
         };

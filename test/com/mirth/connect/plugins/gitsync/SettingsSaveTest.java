@@ -223,6 +223,7 @@ class SettingsSaveTest {
         extensions.setPluginProperties("Git Sync", settings, false);
         plugin.init(settings);
         plugin.start();
+        plugin.awaitClone();
     }
 
     /** Sends a call through the engine's handler, which authorises and audits it. */
@@ -268,6 +269,7 @@ class SettingsSaveTest {
         GitSyncProperties.REMOTE_NAME, "upstream",
         GitSyncProperties.PUSH_RETRY_COUNT, "7",
         GitSyncProperties.PUSH_RETRY_DELAY_MS, "9",
+        GitSyncProperties.REMOTE_TIMEOUT_SECONDS, "11",
         "someFutureSetting", "kept"
     };
 

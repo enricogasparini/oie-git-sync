@@ -14,6 +14,8 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -75,6 +77,7 @@ public class GitRepoManager {
 
   private final ReentrantLock gitLock = new ReentrantLock(true);
   private final Path repoPath;
+  private final CloneFolder folder;
 
   private Git git;
   private String remoteName = "origin";
@@ -90,9 +93,12 @@ public class GitRepoManager {
   private String remoteRefusal;
 
   private boolean remoteExpected;
+  private int remoteTimeoutSeconds = GitSyncProperties.DEFAULT_REMOTE_TIMEOUT_SECONDS;
+  private volatile boolean closed;
 
   public GitRepoManager(Path repoPath) {
     this.repoPath = repoPath;
+    this.folder = new CloneFolder(repoPath);
   }
 
   /**
@@ -103,11 +109,13 @@ public class GitRepoManager {
   public void init(String remoteUrl) throws GitAPIException, IOException {
     gitLock.lock();
     try {
+      requireOpen();
       File repoDir = repoPath.toFile();
       remoteExpected = remoteUrl != null && !remoteUrl.isBlank();
 
-      if (isGitRepo(repoDir)) {
+      if (folder.hasRepository()) {
         logger.info("Opening existing Git repository at {}", repoPath);
+        folder.recover();
         git = Git.open(repoDir);
         useNoSymlinks();
 
@@ -126,22 +134,10 @@ public class GitRepoManager {
           }
         }
       } else if (remoteUrl != null && !remoteUrl.isBlank()) {
-        requireRemoteAllowed();
-        logger.info("Cloning from {} to {}", sanitiseUrl(remoteUrl), repoPath);
-        Files.createDirectories(repoPath);
-        git =
-            Git.cloneRepository()
-                .setURI(remoteUrl)
-                .setRemote(remoteName)
-                .setDirectory(repoDir)
-                .setBranch(branch)
-                .setCredentialsProvider(credentialsProvider)
-                .setNoCheckout(true)
-                .call();
-        useNoSymlinks();
-        if (git.getRepository().exactRef("refs/remotes/" + remoteName + "/" + branch) != null) {
-          checkoutBaseBranch();
-        }
+        folder.requireUnused();
+        cloneToStaging(remoteUrl);
+        folder.install();
+        openClone();
       } else {
         logger.info("Initialising new Git repository at {}", repoPath);
         Files.createDirectories(repoPath);
@@ -513,6 +509,7 @@ public class GitRepoManager {
     git.fetch()
         .setRemote(remoteName)
         .setCredentialsProvider(credentialsProvider)
+        .setTimeout(remoteTimeoutSeconds)
         .setRemoveDeletedRefs(true)
         .call();
   }
@@ -749,6 +746,9 @@ public class GitRepoManager {
         lastException = e;
         logger.warn(
             "Push attempt {}/{} for {} failed: {}", attempt, attempts, branchName, e.getMessage());
+        if (closed) {
+          throw e;
+        }
         if (attempt < attempts) {
           try {
             Thread.sleep(computeRetryDelayMs(attempt));
@@ -813,6 +813,7 @@ public class GitRepoManager {
           git.lsRemote()
               .setRemote(remoteName)
               .setCredentialsProvider(credentialsProvider)
+              .setTimeout(remoteTimeoutSeconds)
               .setHeads(true)
               .call();
       return "Connected successfully. Found " + refs.size() + " remote branch(es).";
@@ -1050,41 +1051,126 @@ public class GitRepoManager {
   public void close() {
     gitLock.lock();
     try {
-      if (git != null) {
-        git.close();
-        git = null;
-      }
+      closeRepository();
     } finally {
       gitLock.unlock();
     }
   }
 
   /**
-   * Nukes the local clone and re-clones from the remote. Used to recover from stale refs, corrupt
-   * working tree, or other local-only issues.
+   * Closes the repository for good when the server stops, but waits only so long for the operation
+   * that is running.
+   *
+   * @return false if that operation still runs
+   */
+  public boolean shutDown(long waitSeconds) {
+    closed = true;
+    try {
+      if (!gitLock.tryLock(waitSeconds, TimeUnit.SECONDS)) {
+        return false;
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return false;
+    }
+    try {
+      closeRepository();
+      return true;
+    } finally {
+      gitLock.unlock();
+    }
+  }
+
+  private void closeRepository() {
+    if (git != null) {
+      git.close();
+      git = null;
+    }
+  }
+
+  private void requireOpen() throws IOException {
+    if (closed) {
+      throw new IOException("The plugin has stopped");
+    }
+  }
+
+  /**
+   * Replaces the local clone with a new one. Clones first, so that a failure leaves the present
+   * clone and every pending change as they were. Then deletes the commits and files that only the
+   * old clone had, including pending changes.
    */
   public void resetLocalRepo(String remoteUrl) throws GitAPIException, IOException {
     gitLock.lock();
     try {
+      if (remoteUrl == null || remoteUrl.isBlank()) {
+        throw new IOException(
+            "There is no remote URL, so the local repository is the only copy. Nothing was reset");
+      }
+      requireOpen();
+      folder.requireCloneOf(remoteName, remoteUrl);
+      List<UnpushedBranch> lost = git == null ? List.of() : getUnpushedBranches();
+      cloneToStaging(remoteUrl);
+
       if (git != null) {
         git.close();
         git = null;
       }
-      // Delete the local repo directory entirely
-      if (Files.exists(repoPath)) {
-        logger.info("Resetting local repo - deleting {}", repoPath);
-        FileUtils.deleteRecursively(repoPath);
+      try {
+        folder.install();
+      } catch (IOException e) {
+        init(remoteUrl);
+        throw e;
       }
-      // Re-initialise (will clone fresh if remoteUrl is set)
-      init(remoteUrl);
+      for (UnpushedBranch branchLost : lost) {
+        logger.warn(
+            "The reset deleted commits that never reached the remote: {}",
+            LogSanitiser.clean(branchLost.toString()));
+      }
+      remoteExpected = true;
+      folder.deleteFiles();
+      openClone();
       logger.info("Local repo reset complete");
     } finally {
       gitLock.unlock();
     }
   }
 
+  private void cloneToStaging(String remoteUrl) throws GitAPIException, IOException {
+    requireRemoteAllowed();
+    logger.info("Cloning from {} to {}", sanitiseUrl(remoteUrl), repoPath);
+    try {
+      Git.cloneRepository()
+          .setURI(remoteUrl)
+          .setRemote(remoteName)
+          .setDirectory(folder.prepareStaging())
+          .setBranch(branch)
+          .setCredentialsProvider(credentialsProvider)
+          .setTimeout(remoteTimeoutSeconds)
+          .setNoCheckout(true)
+          .call()
+          .close();
+    } catch (GitAPIException | IOException | RuntimeException e) {
+      folder.discardStaging();
+      throw e;
+    }
+  }
+
+  /** Opens a new clone and checks out the base branch, if the remote has it. */
+  private void openClone() throws GitAPIException, IOException {
+    git = Git.open(repoPath.toFile());
+    useNoSymlinks();
+    if (git.getRepository().exactRef("refs/remotes/" + remoteName + "/" + branch) != null) {
+      checkoutBaseBranch();
+    }
+  }
+
   // Status getters take gitLock so a concurrent resetLocalRepo() cannot null or close the
   // underlying Git instance between the null-check and the use.
+
+  /** Returns true if the folder already holds a clone, so that opening it needs no network. */
+  public boolean hasClone() {
+    return folder.hasRepository();
+  }
 
   public boolean isInitialised() {
     gitLock.lock();
@@ -1192,6 +1278,16 @@ public class GitRepoManager {
     }
   }
 
+  /** Sets how long a remote operation may wait for a silent Git host. */
+  public void setRemoteTimeoutSeconds(int remoteTimeoutSeconds) {
+    gitLock.lock();
+    try {
+      this.remoteTimeoutSeconds = remoteTimeoutSeconds;
+    } finally {
+      gitLock.unlock();
+    }
+  }
+
   /** Stops every operation that would contact the remote, until the next credentials arrive. */
   public void refuseRemote(String reason) {
     gitLock.lock();
@@ -1240,11 +1336,6 @@ public class GitRepoManager {
   static String sanitiseUrl(String url) {
     RemoteUrl parsed = RemoteUrl.parse(url);
     return parsed.hasUserInfo() ? parsed.withoutUserInfo() : url;
-  }
-
-  private boolean isGitRepo(File dir) {
-    File gitDir = new File(dir, ".git");
-    return gitDir.exists() && gitDir.isDirectory();
   }
 
   private boolean hasRemote() {

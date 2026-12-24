@@ -1897,6 +1897,7 @@ class EngineRoundTripTest {
         when(extensions.getPluginProperties(anyString())).thenAnswer(call -> new Properties());
         server.plugin.init(props);
         server.plugin.start();
+        server.plugin.awaitClone();
         return server;
     }
 
