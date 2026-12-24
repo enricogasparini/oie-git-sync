@@ -12,6 +12,7 @@ Find the message or state you see in the first column. The messages come from Gi
 | What you see | Cause and fix |
 |---|---|
 | State is `Enabled (repo not initialised)` | The clone failed, or the existing one did not open. Check the server log, remote URL and credentials. The next commit, snapshot, import or **Test Connection** tries again |
+| State is `Cloning the repository` | The plugin is still making its first clone. Refresh the panel to see when it finishes. A commit, snapshot or import waits for it |
 | `Base branch '...' does not exist locally or on remote` | The remote has no such branch. Create it with at least one commit, or correct **Base Branch** |
 | `holds files but no Git repository` | **Local Repo Path** names a folder with other files in it. Set it to a new or empty folder |
 | `is not a clone of the configured remote, so the plugin did not delete it` | **Reset Local Repo** found another repository in the folder. Check **Local Repo Path** and **Remote URL**. If they are correct, move the folder away. Then save the settings |

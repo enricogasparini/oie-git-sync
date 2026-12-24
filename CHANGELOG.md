@@ -58,7 +58,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failure changes nothing. It refuses to run without a remote URL, or on a folder
   that is not a clone of that remote. The panel names the commits it would lose.
 - The first clone runs in the background, so OIE starts and deploys its
-  channels without waiting for the Git host.
+  channels without waiting for the Git host. `/status` and the panel say that
+  the clone is running.
 - If a clone failed, the next commit, snapshot, import or connection test tries
   again. Before, only a save of the settings or a restart did.
 - A deletion stays pending, with an error, while another unmerged branch still

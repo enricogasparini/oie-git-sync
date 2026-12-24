@@ -570,7 +570,13 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     status.setEnabled(enabled);
     status.setEnvironmentName(environmentName);
     status.setNodeRole(nodeRole.name());
-    if (repoManager != null && repoManager.isInitialised()) {
+    Thread firstClone = cloning;
+    status.setCloning(
+        repoManager != null && repoManager.isCloning()
+            || firstClone != null && firstClone.isAlive());
+    if (status.isCloning()) {
+      logger.debug("A clone is running, so the status leaves out the branches");
+    } else if (repoManager != null && repoManager.isInitialised()) {
       status.setRepoInitialised(true);
       try {
         status.setBranch(repoManager.getCurrentBranch());

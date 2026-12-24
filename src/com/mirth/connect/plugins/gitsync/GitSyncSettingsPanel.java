@@ -872,16 +872,22 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
 
   // --- Status bar ---
 
+  static String stateText(GitSyncStatus status) {
+    if (!status.isEnabled()) {
+      return "Disabled";
+    }
+    if (status.isCloning()) {
+      return "Cloning the repository";
+    }
+    return status.isRepoInitialised() ? "Active" : "Enabled (repo not initialised)";
+  }
+
   private void updateStatusBar(GitSyncStatus status) {
-    if (status.isEnabled() && status.isRepoInitialised()) {
-      statusIndicator.setText("Active");
-      statusIndicator.setForeground(STATUS_OK);
-    } else if (status.isEnabled()) {
-      statusIndicator.setText("Enabled (repo not initialised)");
-      statusIndicator.setForeground(STATUS_ERROR);
-    } else {
-      statusIndicator.setText("Disabled");
+    statusIndicator.setText(stateText(status));
+    if (!status.isEnabled() || status.isCloning()) {
       statusIndicator.setForeground(STATUS_DISABLED);
+    } else {
+      statusIndicator.setForeground(status.isRepoInitialised() ? STATUS_OK : STATUS_ERROR);
     }
 
     lastSyncLabel.setText(

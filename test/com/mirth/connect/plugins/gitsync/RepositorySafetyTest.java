@@ -628,6 +628,37 @@ class RepositorySafetyTest {
 
     // --- A first clone that runs or failed ---
 
+    @Test
+    void theStatusAnswersWhileTheFirstCloneRuns() throws Exception {
+        try (ServerSocket silent = silentHost()) {
+            GitSyncPlugin plugin = new GitSyncPlugin();
+            Properties settings = settings(plugin);
+            settings.setProperty(GitSyncProperties.REMOTE_URL,
+                    "http://127.0.0.1:" + silent.getLocalPort() + "/r.git");
+            plugin.init(settings);
+            // A settings save clones in its own thread.
+            for (boolean save : new boolean[] {false, true}) {
+                Thread cloning = new Thread(() -> plugin.getStatus());
+                if (save) {
+                    cloning = new Thread(() -> plugin.openRepository());
+                    cloning.start();
+                } else {
+                    plugin.start();
+                }
+                try (var connection = silent.accept()) {
+                    var status = assertTimeoutPreemptively(Duration.ofSeconds(2),
+                            plugin::getStatus);
+                    assertTrue(status.isCloning());
+                    assertFalse(status.isRepoInitialised());
+                }
+                plugin.awaitClone();
+                cloning.join();
+                assertFalse(plugin.getStatus().isCloning());
+            }
+            plugin.stop();
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"commit", "snapshot", "import", "test"})
     void theNextOperationTriesAFailedCloneAgain(String operation) throws Exception {

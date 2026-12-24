@@ -49,6 +49,19 @@ class GitSyncSettingsPanelTest {
     }
 
     @Test
+    void theStateSaysThatTheCloneIsRunning() {
+        GitSyncStatus status = new GitSyncStatus();
+        assertEquals("Disabled", GitSyncSettingsPanel.stateText(status));
+        status.setEnabled(true);
+        assertEquals("Enabled (repo not initialised)", GitSyncSettingsPanel.stateText(status));
+        status.setCloning(true);
+        assertEquals("Cloning the repository", GitSyncSettingsPanel.stateText(status));
+        status.setCloning(false);
+        status.setRepoInitialised(true);
+        assertEquals("Active", GitSyncSettingsPanel.stateText(status));
+    }
+
+    @Test
     void theCredentialSettingsMustFitTogether() {
         String url = "https://h.invalid/r.git";
         CredentialType none = CredentialType.NONE;

@@ -98,6 +98,7 @@ public class GitRepoManager {
   private boolean remoteExpected;
   private int remoteTimeoutSeconds = GitSyncProperties.DEFAULT_REMOTE_TIMEOUT_SECONDS;
   private volatile boolean closed;
+  private volatile boolean cloning;
 
   public GitRepoManager(Path repoPath) {
     this.repoPath = repoPath;
@@ -1247,6 +1248,7 @@ public class GitRepoManager {
 
   private void cloneToStaging(String remoteUrl) throws GitAPIException, IOException {
     requireRemoteAllowed();
+    cloning = true;
     logger.info("Cloning from {} to {}", sanitiseUrl(remoteUrl), repoPath);
     try {
       Git.cloneRepository()
@@ -1262,6 +1264,8 @@ public class GitRepoManager {
     } catch (GitAPIException | IOException | RuntimeException e) {
       folder.discardStaging();
       throw e;
+    } finally {
+      cloning = false;
     }
   }
 
@@ -1280,6 +1284,11 @@ public class GitRepoManager {
   /** Returns true if the folder already holds a clone, so that opening it needs no network. */
   public boolean hasClone() {
     return folder.hasRepository();
+  }
+
+  /** Returns true while a clone runs. Does not wait for it, as the other getters do. */
+  public boolean isCloning() {
+    return cloning;
   }
 
   public boolean isInitialised() {

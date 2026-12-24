@@ -19,6 +19,7 @@ public class GitSyncStatus implements Serializable {
 
   private boolean enabled;
   private boolean repoInitialised;
+  private boolean cloning;
   private String branch;
   private String lastCommitHash;
   private Instant lastSyncTime;
@@ -46,6 +47,15 @@ public class GitSyncStatus implements Serializable {
 
   public void setRepoInitialised(boolean repoInitialised) {
     this.repoInitialised = repoInitialised;
+  }
+
+  /** Returns true while the plugin clones the repository, so that nothing else can use it yet. */
+  public boolean isCloning() {
+    return cloning;
+  }
+
+  public void setCloning(boolean cloning) {
+    this.cloning = cloning;
   }
 
   public String getBranch() {
