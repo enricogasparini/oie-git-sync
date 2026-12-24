@@ -110,7 +110,7 @@ Every endpoint is under `/api/extensions/gitsync/` and needs an OIE login.
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `commitHash` | string | Tip of the base branch | Commit to promote from. The plugin resets the working tree to it, so the imported content matches the commit exactly. The request fails if the commit does not exist |
-| `deploy` | boolean | `false` | Deploys the channels that imported, and any that an earlier import saved but did not deploy. If the import has any error, it deploys none and adds a warning. Leaves out any channel that is not valid on the target |
+| `deploy` | boolean | `false` | Deploys the channels that imported, and any that [still wait for deployment](#what-an-import-leaves-unfinished) after an earlier import. If the import has any error, it deploys none and adds a warning. The engine never deploys a disabled channel, or one that is not valid on the target |
 | `overwrite` | boolean | `true` | Replaces what the target holds. A request that leaves the field out gets the default. `false` keeps a channel that [may have local edits](#how-an-import-finds-local-edits) and reports an error for it. If a changed library, code template or channel group has different content and a different revision number on the target, `false` makes the import fail and import none of that type |
 | `channelIds` | set | None | Channels to promote. None means all changed channels. It filters channels only, so changed libraries, groups, global scripts and the configuration map still import in full |
 | `dryRun` | boolean | `false` | Previews without applying |
@@ -125,9 +125,26 @@ The plugin keeps a list of unfinished artefacts, and an import of something else
 | On the list | Comes off the list when |
 |---|---|
 | Every channel, library, group and script that an import with errors covered, including those it saved | An import that covers it has no errors |
-| A channel saved by an import with `deploy` set to `true`, but not deployed | An import, or a user, deploys it. It also comes off if someone removes it, or if a new version is not valid on the target |
+| A channel saved by an import with `deploy` set to `true`, which now waits for deployment | The plugin sees that the target runs the saved version, or no longer has the channel, or will never deploy it |
 
-The next import covers the first kind even if Git has not changed since, so it can bring back a channel that someone has deleted from the target. It covers the second kind only if `deploy` is `true`. Otherwise it adds a warning that names the channels still waiting.
+The next import covers the first kind even if Git has not changed since, so it can bring back a channel that someone has deleted from the target. It deploys the second kind only if `deploy` is `true`. Otherwise it adds a warning that names the channels still waiting.
+
+The import does not replace a channel on the list if an earlier import saved it and Git has not changed it since. It keeps the target's copy, with any fix made there. With `fresh`, it replaces the channel.
+
+### How the plugin knows that a channel runs
+
+The plugin asks the engine after each deployment, and again at the start of the next import:
+
+| Channel on the target | Result |
+|---|---|
+| Runs the saved revision, started or paused | Finished |
+| Holds the saved revision in the stopped state, as its initial state asks | Finished |
+| Not deployed, or runs an older revision | Waits |
+| Stopped, although its settings ask the engine to start or pause it | Waits, because a failed start looks the same as a channel that someone stopped |
+| Not deployed, and disabled or not valid on the target | Finished, with one warning that names it. Deploy it yourself when it is ready |
+| Deleted | Finished |
+
+The plugin does not look at a finished channel again, so you can undeploy or stop it without a warning. If a waiting channel ran only between two imports, the plugin cannot know that, so the channel still waits.
 
 An import with `fresh` covers everything in the commit. Anything on the list that Git no longer has stays there for the next ordinary import to remove.
 

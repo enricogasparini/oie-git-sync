@@ -28,8 +28,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An import with any error now deploys no channel, and a warning says so. Before,
   it deployed the channels that had imported. To deploy them, fix the errors and
   run the same import again.
-- An import with `deploy` set to true now reports an error if a channel fails to
-  deploy, and a later import tries it again. Before, it reported success.
+- An import with `deploy` set to true now asks the engine whether each channel
+  runs the version that it saved, and reports an error for any that does not. That
+  includes a channel that did not start, and one that the engine left out because
+  a channel it depends on failed. Before, it reported success.
+- A later import with `deploy` set to true deploys those channels again. It does
+  not import them again unless Git has changed them, so it keeps a fix that
+  someone made on the target.
+- An import no longer counts a disabled channel as deployed, and adds a warning
+  that names it.
 - A snapshot stops with an error that names each artefact it could not export,
   and commits nothing. Before, it left the artefact out, so the next import
   deleted it from the target.

@@ -77,7 +77,9 @@ The endpoint also accepts the fully qualified element name, `<com.mirth.connect.
 
 Look for `<success>true</success>` in the response, because a promotion that reports errors can still return HTTP 200. Both examples below do this.
 
-After an error, fix the cause with the help of [Troubleshooting](troubleshooting.md#imports-and-promotions), then promote again. The target remembers what the import did not finish, so the next run retries it. That includes channels that it saved but did not deploy.
+After an error, fix the cause with the help of [Troubleshooting](troubleshooting.md#imports-and-promotions), then promote again. The target remembers what the import did not finish, so the next run retries it. That includes channels that it saved but that do not run yet.
+
+You can fix such a channel on the target. The next run keeps your fix, unless Git has a newer version of the channel.
 
 A promotion with `channelIds` leaves the other unfinished channels waiting, and a warning names them. They wait until you promote without `channelIds`.
 
