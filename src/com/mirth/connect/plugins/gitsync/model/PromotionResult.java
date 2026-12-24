@@ -19,6 +19,7 @@ public class PromotionResult implements Serializable {
   private boolean dryRun;
   private int channelsImported;
   private int channelsDeployed;
+  private List<String> keptChannelIds = new ArrayList<>();
   private List<SyncRecord> records = new ArrayList<>();
   private List<String> errors = new ArrayList<>();
   private List<String> warnings = new ArrayList<>();
@@ -61,6 +62,18 @@ public class PromotionResult implements Serializable {
 
   public void setChannelsDeployed(int channelsDeployed) {
     this.channelsDeployed = channelsDeployed;
+  }
+
+  /**
+   * Returns the channels that the import left as they are because they may have local edits. Each
+   * has one entry in the errors too.
+   */
+  public List<String> getKeptChannelIds() {
+    return keptChannelIds;
+  }
+
+  public void setKeptChannelIds(List<String> keptChannelIds) {
+    this.keptChannelIds = keptChannelIds;
   }
 
   public List<SyncRecord> getRecords() {

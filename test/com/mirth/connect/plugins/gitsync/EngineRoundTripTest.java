@@ -188,6 +188,7 @@ class EngineRoundTripTest {
         mocks.add(graph);
         graph.when(ChannelDependencyServerUtil::getDependencyGraph)
                 .thenAnswer(call -> ChannelDependencyUtil.getDependencyGraph(dependencies));
+        when(config.getChannelDependencies()).thenAnswer(call -> dependencies);
         when(config.getServerSettings()).thenReturn(new ServerSettings());
         mocks.add(mockStatic(com.mirth.connect.donkey.server.controllers.ChannelController.class,
                 Mockito.RETURNS_DEEP_STUBS));
@@ -550,7 +551,6 @@ class EngineRoundTripTest {
         merge(snapshot());
         assertClean(promote(false));
         assertEquals(1, target.channelRows.get("c2")[0]);
-        String promoted = lastPromoted();
         saveRealChannel(target, "c1", "return 'edited';");
         saveRealChannel("c1", "return 2;");
         saveRealChannel("c2", "return 2;");
@@ -566,10 +566,11 @@ class EngineRoundTripTest {
             assertErrorsName("may have local edits", result);
             assertEquals(List.of("c1"), result.getRecords().stream()
                     .filter(r -> !r.isSuccess()).map(SyncRecord::getArtifactId).toList());
+            assertEquals(List.of("c1"), result.getKeptChannelIds());
         }
         assertEquals("return 'edited';", script("c1"));
         assertEquals("return 2;", script("c2"));
-        assertEquals(promoted, lastPromoted());
+        assertEquals(inGitHash("main"), lastPromoted());
 
         assertClean(promote(true));
         assertEquals("return 2;", script("c1"));
@@ -589,7 +590,7 @@ class EngineRoundTripTest {
         assertEquals(1, result.getErrors().size(), String.valueOf(result.getErrors()));
         assertErrorsName("c1", result);
         assertEquals("return 'mine';", script("c1"));
-        assertNull(lastPromoted());
+        assertErrorsName("c1", promote(false));
     }
 
     @Test
@@ -635,7 +636,6 @@ class EngineRoundTripTest {
         }
         merge(snapshot());
         assertClean(promote(false));
-        String promoted = lastPromoted();
         Channel edited = channel("c1");
         edited.setDescription("edited here");
         target.channels.put("c1", edited);
@@ -655,7 +655,8 @@ class EngineRoundTripTest {
             assertErrorsName("Not removed", result);
         }
         assertEquals(Set.of("c1"), target.channels.keySet());
-        assertEquals(promoted, lastPromoted());
+        assertEquals(inGitHash("main"), lastPromoted());
+        assertErrorsName("Not removed", promote(false));
 
         assertClean(promote(true));
         assertTrue(target.channels.isEmpty());
@@ -785,6 +786,8 @@ class EngineRoundTripTest {
             if (chosen.equals("c2")) {
                 assertErrorsName("c1", promoteAndDeploy(false));
                 assertEquals("return 'edited';", script("c1"));
+                verifyDeployed("c3");
+                others.remove("c3");
             }
             assertClean(promoteAndDeploy(true));
             assertEquals("return 1;", script("c1"));
@@ -821,6 +824,92 @@ class EngineRoundTripTest {
         verifyDeployed("c1", "c2");
         assertEquals("return 0;", script("c1"));
         assertEquals("{A=[t1:one]}", state(target));
+    }
+
+    @Test
+    void aKeptChannelDoesNotStopTheOthersFromDeploying() throws Exception {
+        newVersionOfC1();
+        saveRealChannel("c2", "return 1;");
+        merge(snapshot());
+        saveRealChannel(target, "c1", "return 'edited';");
+        dependencies.add(new ChannelDependency("c2", "c1"));
+
+        PromotionResult first = promoteAndDeploy(false);
+
+        assertFalse(first.isSuccess());
+        assertEquals(List.of("c1"), first.getKeptChannelIds());
+        assertEquals(1, first.getErrors().size());
+        assertEquals(1, first.getChannelsDeployed());
+        verifyDeployed("c2");
+        assertEquals(1, first.getWarnings().size());
+        assertTrue(first.getWarnings().get(0).startsWith("Channel c2 depends on channel c1"));
+        assertEquals(inGitHash("main"), lastPromoted());
+
+        // The next import reports the kept channel again, and leaves the others alone.
+        PromotionResult second = promoteAndDeploy(false);
+        assertErrorsName("may have local edits", second);
+        assertEquals(List.of("c1"), second.getKeptChannelIds());
+        assertEquals(List.of(), second.getWarnings());
+        assertEquals(0, second.getChannelsImported());
+        verify(engine, never()).deployChannels(any(), any(), any(), any());
+        assertEquals("return 'edited';", script("c1"));
+
+        PromotionResult other = promoteAndDeploy(false, "c2");
+        assertTrue(other.isSuccess());
+        assertTrue(other.getWarnings().get(1).contains("channels: c1."));
+
+        assertClean(promoteAndDeploy(true));
+        assertEquals("return 1;", script("c1"));
+        verifyDeployed("c1");
+    }
+
+    @Test
+    void anImportThatKeepsAChannelDoesNotLoseThoseThatItsFilterLeftOut() throws Exception {
+        newVersionOfC1();
+        saveRealChannel("c2", "return 1;");
+        merge(snapshot());
+        saveRealChannel(target, "c1", "return 'edited';");
+
+        PromotionResult one = promoteAndDeploy(false, "c1");
+
+        assertEquals(List.of("c1"), one.getKeptChannelIds());
+        assertTrue(one.getWarnings().get(0).contains("channels: c2."));
+        PromotionResult all = promoteAndDeploy(false);
+        assertEquals(List.of("c1"), all.getKeptChannelIds());
+        assertEquals("return 1;", script("c2"));
+        verifyDeployed("c2");
+
+        // A restore of one channel must not make the next import replace an edit to another.
+        saveRealChannel(target, "c2", "return 'edited';");
+        PromotionRequest restore = new PromotionRequest();
+        restore.setFresh(true);
+        restore.setOverwrite(false);
+        restore.setChannelIds(Set.of("c1"));
+        assertEquals(List.of("c1"), target.plugin.promote(restore).getKeptChannelIds());
+        assertClean(promoteAndDeploy(true));
+        assertEquals("return 1;", script("c1"));
+        assertEquals("return 'edited';", script("c2"));
+    }
+
+    @Test
+    void aFailureStillStopsDeploymentIfTheImportAlsoKeptAChannel() throws Exception {
+        newVersionOfC1();
+        saveRealChannel("c2", "return 1;");
+        merge(snapshot());
+        saveRealChannel(target, "c1", "return 'edited';");
+        damageALibrary();
+        String promoted = lastPromoted();
+
+        PromotionResult failed = promoteAndDeploy(false);
+
+        assertEquals(List.of("c1"), failed.getKeptChannelIds());
+        verifyNothingDeployed(failed);
+        assertEquals(promoted, lastPromoted());
+
+        repairTheLibrary();
+        PromotionResult retry = promoteAndDeploy(false);
+        assertEquals(List.of("c1"), retry.getKeptChannelIds());
+        verifyDeployed("c2");
     }
 
     @Test
@@ -1081,7 +1170,7 @@ class EngineRoundTripTest {
         changed.setProperty(GitSyncProperties.ENABLED, "false");
         changed.setProperty(GitSyncProperties.ENVIRONMENT_NAME, "new");
         String commit = "1".repeat(40);
-        var outcome = new ImportState.Outcome(commit, true, false, Map.of(), Set.of(), Set.of());
+        var outcome = new ImportState.Outcome(commit, true, false, Map.of(), Set.of(), Set.of(), Set.of());
         var field = GitSyncPlugin.class.getDeclaredField("importState");
         field.setAccessible(true);
         ImportState.Store store = (ImportState.Store) field.get(target.plugin);
@@ -1564,7 +1653,7 @@ class EngineRoundTripTest {
         return target.plugin.promote(request);
     }
 
-    /** Leaves an edited c1 refused, and c2 and c3 saved but not deployed. */
+    /** Leaves an edited c1 kept, and c2 and c3 saved but not deployed after a failure. */
     private void refuseC1() throws Exception {
         for (String id : List.of("c1", "c2", "c3")) {
             saveRealChannel(id, "return 0;");
@@ -1576,9 +1665,11 @@ class EngineRoundTripTest {
             saveRealChannel(id, "return 1;");
         }
         merge(snapshot());
+        damageALibrary();
         PromotionResult refused = promoteAndDeploy(false);
         assertErrorsName("c1", refused);
         verifyNothingDeployed(refused);
+        repairTheLibrary();
         assertEquals("return 1;", script("c2"));
     }
 

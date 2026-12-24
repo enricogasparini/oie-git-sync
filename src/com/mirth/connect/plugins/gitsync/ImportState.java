@@ -24,9 +24,10 @@ import org.eclipse.jgit.lib.ObjectId;
  * What this server has imported from Git, and what it still has to finish.
  *
  * <p>The server matches the last clean commit, except for the artefacts listed here. An artefact is
- * on the list if an import that included it had an error, or if it is a channel that waits for the
- * deployment that an import asked for. Only an import of that artefact takes it off again, or for a
- * channel also a check that the engine runs it, so an import of something else never loses it.
+ * on the list if an import that included it failed or kept its local edits, or if it is a channel
+ * that waits for the deployment that an import asked for. Only an import of that artefact takes it
+ * off again, or for a channel also a check that the engine runs it, so an import of something else
+ * never loses it.
  */
 final class ImportState {
 
@@ -47,20 +48,21 @@ final class ImportState {
     void update(Consumer<ImportState> change);
   }
 
-  /** What one import did. */
+  /** What one import did. It is clean if nothing failed, even if it kept channels with edits. */
   record Outcome(
       String commit,
       boolean clean,
       boolean deploy,
       Map<Kind, Set<String>> covered,
       Set<String> savedChannels,
-      Set<String> notDeployable) {}
+      Set<String> notDeployable,
+      Set<String> channelsToTryAgain) {}
 
   private static final class Entry {
     /** The commit that the server's copy of the channel came from, or an empty string. */
     private String commit = "";
 
-    /** The last import that included the artefact had an error, there or elsewhere. */
+    /** The last import that included the artefact failed, there or elsewhere, or kept it. */
     private boolean retry;
 
     /** That import saved the channel, so the server's copy came from the commit above. */
@@ -134,7 +136,7 @@ final class ImportState {
     }
   }
 
-  /** Returns the last commit that imported cleanly, or null. */
+  /** Returns the last commit that imported without a failure, or null. */
   String lastCommit() {
     return lastCommit.isEmpty() ? null : lastCommit;
   }
@@ -146,7 +148,7 @@ final class ImportState {
     return ObjectId.isId(commit) ? commit : null;
   }
 
-  /** Returns the artefacts whose last import had an error. */
+  /** Returns the artefacts whose last import failed, kept them or left them out. */
   Set<String> toRetry(Kind kind) {
     Set<String> ids = new HashSet<>();
     unfinished
@@ -206,6 +208,7 @@ final class ImportState {
     // may go back to the version of the last clean import, which no comparison would then show.
     entry.retry = !outcome.clean();
     if (kind == Kind.CHANNEL) {
+      entry.retry |= outcome.channelsToTryAgain().contains(id);
       entry.saved = outcome.savedChannels().contains(id);
       if (entry.saved) {
         entry.commit = outcome.commit();

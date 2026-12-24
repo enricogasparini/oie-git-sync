@@ -32,7 +32,8 @@ class ImportStateTest {
     }
 
     private static Outcome outcome(boolean clean, Set<String> channels, Set<String> saved) {
-        return new Outcome(SECOND, clean, true, Map.of(Kind.CHANNEL, channels), saved, Set.of());
+        return new Outcome(SECOND, clean, true, Map.of(Kind.CHANNEL, channels), saved, Set.of(),
+                Set.of());
     }
 
     @Test

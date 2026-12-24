@@ -9,6 +9,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mirth.connect.donkey.model.channel.DeployedState;
 import com.mirth.connect.donkey.util.DonkeyElement;
 import com.mirth.connect.model.Channel;
+import com.mirth.connect.model.ChannelDependency;
 import com.mirth.connect.model.ChannelGroup;
 import com.mirth.connect.model.ChannelMetadata;
 import com.mirth.connect.model.ChannelTag;
@@ -96,13 +97,14 @@ class PromotionService {
         repoManager.withRepoLock(() -> promoteUnderLock(request, store, result));
 
     if (!request.isDryRun()) {
-      boolean imported = result.getErrors().isEmpty();
+      boolean imported = nothingFailed(result);
       if (request.isDeploy() && !mayDeploy(result)) {
         result.addWarning(
             "Deployment skipped: no channel was deployed, because part of the import failed. Fix"
                 + " the errors and run the same import again. It also deploys the channels that"
                 + " imported this time.");
       } else if (request.isDeploy() && !deployChannelIds.isEmpty()) {
+        warnDependents(deployChannelIds, result);
         deployChannels(deployChannelIds, store, result);
       }
       if (imported) {
@@ -116,11 +118,35 @@ class PromotionService {
   }
 
   /**
-   * Decides whether an import may deploy the channels that it saved. Any error stops all of them,
-   * including an edited channel that overwrite=false kept. Nothing else decides this.
+   * Decides whether an import may deploy the channels that it saved. Any failure stops all of them.
+   * An edited channel that overwrite=false kept is not a failure. Nothing else decides this.
    */
   private static boolean mayDeploy(PromotionResult result) {
-    return result.getErrors().isEmpty();
+    return nothingFailed(result);
+  }
+
+  /** Returns true if every error is about a channel that the import kept for its local edits. */
+  private static boolean nothingFailed(PromotionResult result) {
+    return result.getErrors().size() == result.getKeptChannelIds().size();
+  }
+
+  /** The engine deploys a channel without a check on those it depends on but was not given. */
+  private static void warnDependents(Set<String> deployChannelIds, PromotionResult result) {
+    if (result.getKeptChannelIds().isEmpty()) {
+      return;
+    }
+    for (ChannelDependency dependency :
+        ConfigurationController.getInstance().getChannelDependencies()) {
+      if (deployChannelIds.contains(dependency.getDependentId())
+          && result.getKeptChannelIds().contains(dependency.getDependencyId())) {
+        result.addWarning(
+            "Channel "
+                + dependency.getDependentId()
+                + " depends on channel "
+                + dependency.getDependencyId()
+                + ", which the import kept as it is. Check that the two still work together.");
+      }
+    }
   }
 
   private static void warnUnfinished(
@@ -128,10 +154,11 @@ class PromotionService {
     Set<String> toDeploy = new TreeSet<>(state.toDeploy());
     Set<String> toRetry = new TreeSet<>(state.toRetry(ImportState.Kind.CHANNEL));
     toRetry.removeAll(toDeploy);
+    toRetry.removeAll(result.getKeptChannelIds());
     toDeploy.removeAll(triedNow);
     if (!toRetry.isEmpty()) {
       result.addWarning(
-          "An earlier import had errors, and this one left out some of its channels: "
+          "This import left out these unfinished channels: "
               + String.join(", ", toRetry)
               + ". Import again without channelIds to finish them.");
     }
@@ -181,6 +208,12 @@ class PromotionService {
     // Filter to requested channel IDs if specified. The filter applies to channels only; changed
     // libraries, groups, global scripts, and the config map are still imported in full.
     if (request.getChannelIds() != null && !request.getChannelIds().isEmpty()) {
+      // With fresh, the changes found above are not only those since the last import.
+      changed.leftOutChannelIds.addAll(detectChanges(state.lastCommit(), targetCommit).channelIds);
+      changed.leftOutChannelIds.removeAll(request.getChannelIds());
+      // Those on the list stay there without a new record.
+      changed.leftOutChannelIds.removeAll(state.toRetry(ImportState.Kind.CHANNEL));
+      changed.leftOutChannelIds.removeAll(state.toDeploy());
       changed.channelIds.retainAll(request.getChannelIds());
       changed.savedChannelIds.retainAll(request.getChannelIds());
     }
@@ -256,14 +289,22 @@ class PromotionService {
       String commit,
       ImportState.Store store,
       PromotionResult result) {
+    Map<ImportState.Kind, Set<String>> covered = changed.byKind();
+    Set<String> tryAgain = new HashSet<>(result.getKeptChannelIds());
+    if (!tryAgain.isEmpty()) {
+      // The caller has to import again for the kept channel, and must not lose these by then.
+      tryAgain.addAll(changed.leftOutChannelIds);
+      covered.get(ImportState.Kind.CHANNEL).addAll(changed.leftOutChannelIds);
+    }
     ImportState.Outcome outcome =
         new ImportState.Outcome(
             commit,
-            result.getErrors().isEmpty(),
+            nothingFailed(result),
             request.isDeploy(),
-            changed.byKind(),
+            covered,
             channels.saved,
-            channels.notDeployable);
+            channels.notDeployable,
+            tryAgain);
     store.update(state -> state.imported(outcome));
   }
 
@@ -719,6 +760,7 @@ class PromotionService {
         SyncRecord.failure(
             ArtifactType.CHANNEL, action, channel.getId(), channel.getName(), reason));
     result.addError("Channel " + channel.getId() + " ('" + channel.getName() + "'): " + reason);
+    result.getKeptChannelIds().add(channel.getId());
   }
 
   /**
@@ -1330,6 +1372,9 @@ class PromotionService {
 
     /** Channels that an earlier import saved and that need no new import, only deployment. */
     final Set<String> savedChannelIds = new HashSet<>();
+
+    /** Channels that Git changed but that the request did not choose. */
+    final Set<String> leftOutChannelIds = new HashSet<>();
 
     final Set<String> libraryIds;
     final Set<String> channelGroupIds;
