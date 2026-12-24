@@ -59,6 +59,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that is not a clone of that remote. The panel names the commits it would lose.
 - The first clone runs in the background, so OIE starts and deploys its
   channels without waiting for the Git host.
+- If a clone failed, the next commit, snapshot, import or connection test tries
+  again. Before, only a save of the settings or a restart did.
 - A deletion stays pending, with an error, while another unmerged branch still
   has the channel or library, or if merging your branch would leave it on the
   base branch. The error says what to merge or delete.

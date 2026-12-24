@@ -625,4 +625,58 @@ class RepositorySafetyTest {
             plugin.stop();
         }
     }
+
+    // --- A first clone that runs or failed ---
+
+    @ParameterizedTest
+    @ValueSource(strings = {"commit", "snapshot", "import", "test"})
+    void theNextOperationTriesAFailedCloneAgain(String operation) throws Exception {
+        Files.move(bare, root.resolve("away"));
+        GitSyncPlugin plugin = startPlugin(true);
+        try (var factory = mockStatic(ControllerFactory.class, RETURNS_DEEP_STUBS)) {
+            deleteOrders();
+            assertFalse(plugin.getStatus().isRepoInitialised());
+            IllegalStateException failure = assertThrows(IllegalStateException.class,
+                    () -> run(plugin, operation));
+            assertTrue(failure.getMessage().contains("not initialised"), failure.getMessage());
+            assertTrue(failure.getMessage().contains("try again"), failure.getMessage());
+            assertEquals(1, plugin.getPending("alice").getChanges().size());
+
+            Files.move(root.resolve("away"), bare);
+            try {
+                run(plugin, operation);
+            } catch (Exception e) {
+                // Some operations need more of the engine than this test has.
+                assertFalse(String.valueOf(e.getMessage()).contains("not initialised"), e::toString);
+            }
+            assertTrue(plugin.getStatus().isRepoInitialised());
+        } finally {
+            plugin.stop();
+        }
+    }
+
+    private static void run(GitSyncPlugin plugin, String operation) throws Exception {
+        switch (operation) {
+            case "commit" -> plugin.commitPending("alice", "Retry");
+            case "snapshot" -> plugin.triggerFullSync();
+            case "import" -> {
+                var request = new com.mirth.connect.plugins.gitsync.model.PromotionRequest();
+                request.setDryRun(true);
+                plugin.promote(request);
+            }
+            default -> plugin.testConnection();
+        }
+    }
+
+    @Test
+    void aDisabledPluginDoesNotClone() throws Exception {
+        GitSyncPlugin plugin = new GitSyncPlugin();
+        Properties settings = settings(plugin);
+        settings.setProperty(GitSyncProperties.ENABLED, "false");
+        plugin.init(settings);
+        plugin.start();
+        assertThrows(IllegalStateException.class, () -> run(plugin, "import"));
+        assertFalse(Files.exists(clone.resolve(".git")));
+        plugin.stop();
+    }
 }

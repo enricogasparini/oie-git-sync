@@ -102,6 +102,9 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
   private volatile Properties currentProperties;
   private volatile Thread cloning;
 
+  /** Guards against two threads that open the repository, or replace its manager, at once. */
+  private final Object opening = new Object();
+
   public GitSyncPlugin() {
     instance = this;
   }
@@ -209,6 +212,29 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     }
   }
 
+  /**
+   * Opens the repository if that failed before, so that an operation can go on once the cause is
+   * gone. Waits for the Git host, so neither the start of the engine nor a save hook may call it.
+   */
+  void openRepository() {
+    awaitClone();
+    synchronized (opening) {
+      GitRepoManager manager = repoManager;
+      if (!enabled || manager == null) {
+        throw new IllegalStateException("Git Sync is not enabled");
+      }
+      if (!manager.isInitialised()) {
+        open(manager);
+      }
+      if (!manager.isInitialised()) {
+        throw new IllegalStateException(
+            "The Git repository is not initialised: "
+                + status.getLastError()
+                + ". Check the server log, the remote URL and the credential, then try again");
+      }
+    }
+  }
+
   private void open(GitRepoManager manager) {
     try {
       manager.init(remoteUrl());
@@ -255,18 +281,19 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       currentProperties = SettingsStore.save(currentProperties, properties);
     }
     awaitClone();
-    if (repoManager != null) {
-      repoManager.close();
+    synchronized (opening) {
+      if (repoManager != null) {
+        repoManager.close();
+      }
+      applyProperties(currentProperties);
+      if (enabled) {
+        open(repoManager);
+      }
     }
-    applyProperties(currentProperties);
-
-    if (enabled) {
-      open(repoManager);
-      if (!couldPush && GitSyncProperties.pushes(currentProperties)) {
-        String warning = getStatus().unpushedWarning();
-        if (!warning.isEmpty()) {
-          logger.warn(LogSanitiser.clean(warning));
-        }
+    if (enabled && !couldPush && GitSyncProperties.pushes(currentProperties)) {
+      String warning = getStatus().unpushedWarning();
+      if (!warning.isEmpty()) {
+        logger.warn(LogSanitiser.clean(warning));
       }
     }
 
@@ -579,12 +606,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
   }
 
   public GitSyncStatus triggerFullSync() throws Exception {
-    if (!enabled) {
-      throw new IllegalStateException("Git Sync is not enabled");
-    }
-    if (repoManager == null || !repoManager.isInitialised()) {
-      throw new IllegalStateException("Git repository is not initialised");
-    }
+    openRepository();
 
     List<SyncRecord> syncRecords = new ArrayList<>();
     int[] totalCount = {0};
@@ -799,9 +821,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
   }
 
   public String testConnection() throws Exception {
-    if (repoManager == null || !repoManager.isInitialised()) {
-      throw new IllegalStateException("Git repository is not initialised");
-    }
+    openRepository();
     return repoManager.testConnection();
   }
 
@@ -876,12 +896,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
   }
 
   private String commit(String username, String customMessage, String trailer) throws Exception {
-    if (!enabled) {
-      throw new IllegalStateException("Git Sync is not enabled");
-    }
-    if (repoManager == null || !repoManager.isInitialised()) {
-      throw new IllegalStateException("Git repository is not initialised");
-    }
+    openRepository();
 
     PendingChangeList pending = pendingTracker.getPending(username);
     if (pending.isEmpty()) {
@@ -1144,9 +1159,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
    * heavy lifting to {@link PromotionService}, then handles state persistence and audit logging.
    */
   public PromotionResult promote(PromotionRequest request) throws Exception {
-    if (repoManager == null || !repoManager.isInitialised()) {
-      throw new IllegalStateException("Git repository is not initialised");
-    }
+    openRepository();
 
     PromotionResult result =
         new PromotionService(repoManager, serializer).promote(request, importState);
