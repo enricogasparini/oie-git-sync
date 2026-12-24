@@ -61,7 +61,7 @@ final class ImportState {
       Set<String> savedChannels,
       Set<String> notDeployable,
       Set<String> channelsToTryAgain,
-      Set<String> leftOutChannels) {}
+      Map<Kind, Set<String>> leftOut) {}
 
   private static final class Entry {
     /** The commit that the server's copy of the channel came from, or an empty string. */
@@ -215,9 +215,14 @@ final class ImportState {
   void imported(Outcome outcome) {
     outcome.covered().forEach((kind, ids) -> ids.forEach(id -> record(kind, id, outcome)));
     // The last commit moves past these changes, so only the list can bring them back.
-    for (String id : outcome.leftOutChannels()) {
-      unfinished.get(Kind.CHANNEL).computeIfAbsent(id, key -> newEntry(Kind.CHANNEL)).retry = true;
-    }
+    outcome
+        .leftOut()
+        .forEach(
+            (kind, ids) ->
+                ids.forEach(
+                    id ->
+                        unfinished.get(kind).computeIfAbsent(id, key -> newEntry(kind)).retry =
+                            true));
     if (outcome.clean()) {
       lastCommit = outcome.commit();
     }

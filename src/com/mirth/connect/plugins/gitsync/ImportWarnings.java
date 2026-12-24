@@ -7,6 +7,7 @@ package com.mirth.connect.plugins.gitsync;
 import com.mirth.connect.model.ChannelDependency;
 import com.mirth.connect.plugins.gitsync.model.PromotionResult;
 import com.mirth.connect.server.controllers.ConfigurationController;
+import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.function.Consumer;
@@ -53,6 +54,33 @@ final class ImportWarnings {
           "This import left out these unfinished channels: "
               + String.join(", ", channelIds)
               + ". To finish them, import again without channelIds and without fresh.");
+    }
+  }
+
+  static void addOtherRepository(String known, Set<String> dropped, PromotionResult result) {
+    result.addWarning(
+        "This server last imported commit "
+            + known
+            + ", which is missing from the repository or shares no history with the commit to"
+            + " import. The import treats Git as a new repository: it covers everything there and"
+            + " removes nothing from this server."
+            + (dropped.isEmpty()
+                ? ""
+                : " It no longer tracks these unfinished channels: "
+                    + String.join(", ", dropped)
+                    + "."));
+  }
+
+  /** Names what an import with fresh leaves behind. Its channels are in another warning. */
+  static void addNotRemoved(Map<ImportState.Kind, Set<String>> leftOut, PromotionResult result) {
+    Set<String> ids = new TreeSet<>(leftOut.get(ImportState.Kind.LIBRARY));
+    ids.addAll(leftOut.get(ImportState.Kind.GROUP));
+    if (!ids.isEmpty()) {
+      result.addWarning(
+          "Git no longer has these code template libraries and channel groups, but an import with"
+              + " fresh removes nothing: "
+              + String.join(", ", ids)
+              + ". The next import without fresh removes them.");
     }
   }
 

@@ -953,6 +953,57 @@ class EngineRoundTripTest {
         assertEquals("return 2;", script("c1"));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"", "c1", "c2"})
+    void anImportWithFreshRemembersWhatGitDeleted(String chosen) throws Exception {
+        newVersionOfC1();
+        save(source, List.of(library("A", "t1")), List.of(template("t1", "one")));
+        merge(snapshot());
+        assertTrue(promoteAndDeploy(true).isSuccess());
+        changeMain(work -> {
+            FileUtils.deleteRecursively(work.resolve("channels/c2"));
+            FileUtils.deleteRecursively(work.resolve("code-templates/A"));
+        });
+        use(target);
+        engine.undeploy("c2");
+
+        for (boolean dryRun : List.of(true, false, false)) {
+            PromotionRequest request = new PromotionRequest();
+            request.setFresh(true);
+            request.setDryRun(dryRun);
+            request.setChannelIds(chosen.isEmpty() ? null : Set.of(chosen));
+            PromotionResult fresh = target.plugin.promote(request);
+            assertTrue(fresh.isSuccess(), String.valueOf(fresh.getErrors()));
+            String warnings = String.valueOf(fresh.getWarnings());
+            assertTrue(warnings.contains("left out") && warnings.contains("c2"), warnings);
+            assertTrue(warnings.contains("removes nothing: A."), warnings);
+            assertEquals(Set.of("c1", "c2"), target.channelRows.keySet());
+        }
+
+        assertClean(promote(true));
+        assertEquals(Set.of("c1"), target.channelRows.keySet());
+        assertEquals("{}", state(target));
+        assertEquals("", property(GitSyncProperties.UNFINISHED_IMPORTS) == null ? ""
+                : property(GitSyncProperties.UNFINISHED_IMPORTS));
+    }
+
+    @Test
+    void aLaterImportKeepsAnEditOfAChannelThatFreshDidNotRemove() throws Exception {
+        newVersionOfC1();
+        changeMain(work -> FileUtils.deleteRecursively(work.resolve("channels/c2")));
+        use(target);
+        engine.undeploy("c2");
+        PromotionRequest request = new PromotionRequest();
+        request.setFresh(true);
+        assertTrue(target.plugin.promote(request).isSuccess());
+        saveRealChannel(target, "c2", "return 'edited';");
+
+        PromotionResult result = promote(false);
+
+        assertEquals(List.of("c2"), result.getKeptChannelIds());
+        assertEquals("return 'edited';", script("c2"));
+    }
+
     private PromotionResult preview(String id) throws Exception {
         use(target);
         PromotionRequest request = new PromotionRequest();
@@ -1431,7 +1482,7 @@ class EngineRoundTripTest {
         changed.setProperty(GitSyncProperties.ENVIRONMENT_NAME, "new");
         String commit = "1".repeat(40);
         var outcome = new ImportState.Outcome(commit, true, false, Map.of(), Set.of(), Set.of(), Set.of(),
-                Set.of());
+                Map.of());
         var field = GitSyncPlugin.class.getDeclaredField("importState");
         field.setAccessible(true);
         ImportState.Store store = (ImportState.Store) field.get(target.plugin);

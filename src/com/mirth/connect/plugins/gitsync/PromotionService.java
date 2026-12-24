@@ -159,34 +159,36 @@ class PromotionService {
       changed.libraryIds.addAll(state.toRetry(ImportState.Kind.LIBRARY));
       changed.channelGroupIds.addAll(state.toRetry(ImportState.Kind.GROUP));
       changed.globalScriptsChanged |= !state.toRetry(ImportState.Kind.SCRIPTS).isEmpty();
+    } else {
+      // It covers only what the commit holds, so a later import has to remove the rest.
+      changed.addLeftOut(detectChanges(state.lastCommit(), targetCommit), state);
     }
 
     // Filter to requested channel IDs if specified. The filter applies to channels only; changed
     // libraries, groups, global scripts, and the config map are still imported in full.
-    Set<String> leftOut = new TreeSet<>();
     if (request.getChannelIds() != null && !request.getChannelIds().isEmpty()) {
       // With fresh, the changes found above are not only those since the last import.
-      changed.leftOutChannelIds.addAll(detectChanges(state.lastCommit(), targetCommit).channelIds);
+      Set<String> leftOut = changed.leftOut.get(ImportState.Kind.CHANNEL);
+      leftOut.addAll(detectChanges(state.lastCommit(), targetCommit).channelIds);
+      leftOut.addAll(state.toRetry(ImportState.Kind.CHANNEL));
       // Git may have a newer version of a channel that only waits for its deployment.
       Set<String> waiting = state.toDeploy();
       waiting.removeAll(savedAsInGit(state, targetCommit));
-      changed.leftOutChannelIds.addAll(waiting);
-      changed.leftOutChannelIds.removeAll(request.getChannelIds());
+      leftOut.addAll(waiting);
       changed.channelIds.retainAll(request.getChannelIds());
       changed.savedChannelIds.retainAll(request.getChannelIds());
-      leftOut.addAll(changed.leftOutChannelIds);
-      leftOut.addAll(state.toRetry(ImportState.Kind.CHANNEL));
-      leftOut.removeAll(request.getChannelIds());
-      if (request.isDryRun()) {
-        ImportWarnings.addLeftOut(leftOut, result);
-      }
+      leftOut.removeAll(changed.byKind().get(ImportState.Kind.CHANNEL));
+    }
+    ImportWarnings.addNotRemoved(changed.leftOut, result);
+    if (request.isDryRun()) {
+      ImportWarnings.addLeftOut(changed.leftOut.get(ImportState.Kind.CHANNEL), result);
     }
     ImportWarnings.addUnsafeIds(changed.unsafeIds, result);
     warnFixedHere(changed.savedChannelIds, result);
 
     boolean mayDeploySaved = request.isDeploy() || request.isDryRun();
     if (changed.isEmpty() && (changed.savedChannelIds.isEmpty() || !mayDeploySaved)) {
-      if (leftOut.isEmpty()) {
+      if (changed.leftOut.values().stream().allMatch(Set::isEmpty)) {
         result.addWarning("No changes detected since last promotion.");
       }
       ChannelOutcome none = new ChannelOutcome(changed);
@@ -232,17 +234,7 @@ class PromotionService {
     }
     Set<String> dropped = new TreeSet<>(state.toRetry(ImportState.Kind.CHANNEL));
     dropped.addAll(state.toDeploy());
-    result.addWarning(
-        "This server last imported commit "
-            + known
-            + ", which is missing from the repository or shares no history with the commit to"
-            + " import. The import treats Git as a new repository: it covers everything there and"
-            + " removes nothing from this server."
-            + (dropped.isEmpty()
-                ? ""
-                : " It no longer tracks these unfinished channels: "
-                    + String.join(", ", dropped)
-                    + "."));
+    ImportWarnings.addOtherRepository(known, dropped, result);
     state.startOver();
     if (!request.isDryRun()) {
       ImportWarnings.update(store, ImportState::startOver, result);
@@ -328,7 +320,7 @@ class PromotionService {
             channels.saved,
             channels.notDeployable,
             Set.copyOf(result.getKeptChannelIds()),
-            changed.leftOutChannelIds);
+            changed.leftOut);
     ImportWarnings.update(store, state -> state.imported(outcome), result);
   }
 
@@ -1448,8 +1440,12 @@ class PromotionService {
     /** Channels that an earlier import saved and that need no new import, only deployment. */
     final Set<String> savedChannelIds = new HashSet<>();
 
-    /** Channels that Git changed but that the request did not choose. */
-    final Set<String> leftOutChannelIds = new HashSet<>();
+    /** What Git changed but the request does not cover. */
+    final Map<ImportState.Kind, Set<String>> leftOut =
+        Map.of(
+            ImportState.Kind.CHANNEL, new TreeSet<>(),
+            ImportState.Kind.LIBRARY, new TreeSet<>(),
+            ImportState.Kind.GROUP, new TreeSet<>());
 
     /** Paths in Git that the import skips because they hold no valid ID. */
     final Set<String> unsafeIds = new TreeSet<>();
@@ -1467,6 +1463,16 @@ class PromotionService {
       this.libraryIds = libraryIds;
       this.channelGroupIds = channelGroupIds;
       this.globalScriptsChanged = globalScriptsChanged;
+    }
+
+    /** Adds what changed since the last import, or is unfinished, and is not covered here. */
+    void addLeftOut(ChangedArtifacts sinceLastImport, ImportState state) {
+      leftOut.forEach(
+          (kind, ids) -> {
+            ids.addAll(sinceLastImport.byKind().get(kind));
+            ids.addAll(state.toRetry(kind));
+            ids.removeAll(byKind().get(kind));
+          });
     }
 
     Map<ImportState.Kind, Set<String>> byKind() {
