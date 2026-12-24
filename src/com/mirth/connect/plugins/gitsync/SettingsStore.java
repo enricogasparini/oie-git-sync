@@ -85,6 +85,7 @@ final class SettingsStore {
       keepImportState(held, updated);
     }
     try {
+      requireRole(incoming);
       requireReadable(incoming, before);
       protectSecrets(updated);
       storeAll(updated);
@@ -202,6 +203,15 @@ final class SettingsStore {
       }
     }
     return false;
+  }
+
+  /** Refuses a role that does not exist, because it would count as BOTH and turn tracking on. */
+  private static void requireRole(Properties incoming) {
+    String role = incoming.getProperty(GitSyncProperties.NODE_ROLE, "");
+    if (!role.isBlank() && !NodeRole.parse(role).name().equalsIgnoreCase(role.trim())) {
+      throw new IllegalStateException(
+          "The node role must be CONTRIBUTOR, RECEIVER or BOTH, not '" + role + "'");
+    }
   }
 
   /** Refuses a new secret that looks encrypted, unless this server can read it. */

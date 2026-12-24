@@ -825,13 +825,15 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     final String workingId = parent.startWorking("Committing to Git...");
     SwingWorker<GitSyncStatus, Void> worker =
         new SwingWorker<GitSyncStatus, Void>() {
+          private String before;
+
           @Override
           public GitSyncStatus doInBackground() {
             try {
-              return parent
-                  .mirthClient
-                  .getServlet(GitSyncServletInterface.class)
-                  .commitPending(null, message);
+              GitSyncServletInterface servlet =
+                  parent.mirthClient.getServlet(GitSyncServletInterface.class);
+              before = servlet.getStatus().getLastCommitHash();
+              return servlet.commitPending(null, message);
             } catch (Exception e) {
               parent.alertThrowable(parent, e);
               return null;
@@ -844,11 +846,7 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
             try {
               GitSyncStatus status = get();
               if (status != null) {
-                parent.alertInformation(
-                    parent,
-                    "Committed to branch (last commit: "
-                        + shortHash(status.getLastCommitHash())
-                        + ")");
+                parent.alertInformation(parent, commitOutcome(before, status.getLastCommitHash()));
               }
             } catch (Exception e) {
               parent.alertThrowable(parent, e);

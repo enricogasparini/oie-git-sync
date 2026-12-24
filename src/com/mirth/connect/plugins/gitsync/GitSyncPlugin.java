@@ -1195,7 +1195,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
 
   public List<SyncRecord> getSyncLog(int limit) {
     synchronized (syncLog) {
-      int size = Math.min(limit, syncLog.size());
+      int size = Math.max(0, Math.min(limit, syncLog.size()));
       return new ArrayList<>(syncLog.subList(0, size));
     }
   }

@@ -5,6 +5,7 @@
 package com.mirth.connect.plugins.gitsync;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.mirth.connect.plugins.gitsync.model.GitSyncStatus;
@@ -65,6 +66,25 @@ class GitSyncSettingsPanelTest {
         assertTrue(GitSyncSettingsPanel.credentialProblem(
                         "https://dummy@h.invalid/r.git", token, false, true, false)
                 .contains("out of the remote URL"));
+    }
+
+    @Test
+    void anImportAppliesTheCommitOfItsPreview() {
+        assertEquals("abc",
+                GitSyncSettingsPanel.applyRequest(true, false, "abc").getCommitHash());
+    }
+
+    @Test
+    void aCommitThatChangedNothingNamesNoCommit() {
+        assertFalse(GitSyncSettingsPanel.commitOutcome("abc", "abc").contains("abc"));
+        assertTrue(GitSyncSettingsPanel.commitOutcome(null, "abc").contains("abc"));
+    }
+
+    @Test
+    void theResetWarningNamesTheCommitsItWouldDelete() {
+        assertTrue(GitSyncSettingsPanel.resetWarning("work/alice (2 commits)")
+                .contains("lose:\nwork/alice"));
+        assertFalse(GitSyncSettingsPanel.resetWarning("").contains("push first"));
     }
 
     @Test

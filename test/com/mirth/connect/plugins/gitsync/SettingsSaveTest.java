@@ -418,6 +418,22 @@ class SettingsSaveTest {
     }
 
     @Test
+    void refusesARoleThatDoesNotExist() throws Throwable {
+        start(HIDDEN);
+        assertThrows(MirthApiException.class,
+                () -> save(true, GitSyncProperties.NODE_ROLE, "RECIEVER"));
+        assertEquals("BOTH", table.get(GitSyncProperties.NODE_ROLE));
+        save(true, GitSyncProperties.NODE_ROLE, "receiver");
+        assertEquals(NodeRole.RECEIVER, plugin.getNodeRole());
+    }
+
+    @Test
+    void aLogRequestWithANegativeLimitGetsNothing() throws Throwable {
+        start();
+        assertEquals(List.of(), gitSync("getSyncLog", -1));
+    }
+
+    @Test
     void reportsThatTheDatabaseRefusedTheSettings() throws Throwable {
         start();
         doAnswer(call -> {
