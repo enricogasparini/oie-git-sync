@@ -43,7 +43,6 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.StandardCopyOption;
 import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -764,7 +763,6 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
         driftPattern.isBlank()
             ? resolveBranchPattern(username)
             : resolveDriftBranchPattern(username);
-    Path userDir = pendingTracker.getUserDir(username);
 
     // Gather paths to add/remove based on manifest
     List<String> pathsToAdd = new ArrayList<>();
@@ -813,15 +811,14 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
                 FileUtils.deleteRecursively(targetPath);
               }
             } else {
-              Path sourceSubPath =
-                  switch (change.getType()) {
-                    case CHANNEL -> Paths.get("channels", change.getId());
-                    case CODE_TEMPLATE_LIBRARY -> Paths.get("code-templates", change.getId());
-                  };
-              Path sourceDir = userDir.resolve(sourceSubPath);
-              Path targetDir = workingTreeRoot.resolve(sourceSubPath);
-              if (Files.exists(sourceDir)) {
-                copyRecursively(sourceDir, targetDir);
+              // Replaces the whole folder, so a template deleted from a library goes from Git too.
+              // commitToBranch stages the deletions.
+              if (!pendingTracker.copyPendingTo(
+                  username, change.getType(), change.getId(), workingTreeRoot)) {
+                logger.warn(
+                    "No pending copy of {} {}, so its files in Git stay as they are",
+                    change.getType(),
+                    LogSanitiser.clean(change.getId()));
               }
             }
           }
@@ -974,28 +971,6 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       }
     } catch (IOException e) {
       logger.warn("Failed to clear {} before full sync; stale artefacts may remain", dirName, e);
-    }
-  }
-
-  private void copyRecursively(Path source, Path target) throws IOException {
-    if (Files.isDirectory(source)) {
-      Files.createDirectories(target);
-      try (var stream = Files.list(source)) {
-        stream.forEach(
-            child -> {
-              try {
-                copyRecursively(child, target.resolve(child.getFileName()));
-              } catch (IOException e) {
-                throw new RuntimeException(e);
-              }
-            });
-      }
-    } else {
-      Path parent = target.getParent();
-      if (parent != null) {
-        Files.createDirectories(parent);
-      }
-      Files.copy(source, target, StandardCopyOption.REPLACE_EXISTING);
     }
   }
 

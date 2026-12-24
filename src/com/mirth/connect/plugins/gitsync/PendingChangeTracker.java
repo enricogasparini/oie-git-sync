@@ -45,6 +45,7 @@ public class PendingChangeTracker {
   private static final Logger logger = LogManager.getLogger(PendingChangeTracker.class);
   private static final String PENDING_DIR = ".gitsync-pending";
   private static final String MANIFEST_FILE = "manifest.json";
+  private static final String STAGING_DIR = ".staging";
 
   /** ObjectMapper configured once — thread-safe for serialise/parse after construction. */
   private static final ObjectMapper MAPPER =
@@ -86,7 +87,7 @@ public class PendingChangeTracker {
       removeFromAllUsers(change.getType(), change.getId(), username);
 
       if (writer != null) {
-        writer.write(userDir(username));
+        writeArtefact(userDir(username), change, writer);
       }
 
       PendingChangeList list = loadManifest(username);
@@ -95,6 +96,70 @@ public class PendingChangeTracker {
 
       logger.debug(
           "Recorded pending {} {} for user {}", change.getType(), change.getAction(), username);
+    } finally {
+      lock.unlock();
+    }
+  }
+
+  /**
+   * Replaces the artefact's pending folder with what the writer produces, so files from an earlier
+   * save, such as a template since deleted, do not stay. Writes to a separate folder first: a
+   * writer that fails leaves the earlier copy whole.
+   */
+  private void writeArtefact(Path userDir, PendingChange change, ArtefactWriter writer)
+      throws IOException {
+    Path staging = userDir.resolve(STAGING_DIR);
+    FileUtils.deleteRecursively(staging);
+    Files.createDirectories(staging);
+    try {
+      writer.write(staging);
+      Path written = artefactDir(staging, change.getType(), change.getId());
+      if (Files.exists(written)) {
+        Path target = artefactDir(userDir, change.getType(), change.getId());
+        Files.createDirectories(target);
+        FileUtils.deleteRecursively(target);
+        Files.move(written, target);
+      }
+    } finally {
+      FileUtils.deleteRecursivelyQuietly(staging);
+    }
+  }
+
+  /**
+   * Replaces the artefact's folder under {@code targetRoot} with the user's pending copy. Holds the
+   * tracker lock, so a save cannot change the copy part-way. If there is no complete pending copy,
+   * leaves the target alone.
+   *
+   * @return true if the folder was replaced
+   */
+  public boolean copyPendingTo(String username, Type type, String id, Path targetRoot)
+      throws IOException {
+    lock.lock();
+    try {
+      Path source = artefactDir(userDir(username), type, id);
+      String mainFile =
+          switch (type) {
+            case CHANNEL -> "channel.xml";
+            case CODE_TEMPLATE_LIBRARY -> "library.xml";
+          };
+      if (!Files.isRegularFile(source.resolve(mainFile))) {
+        return false;
+      }
+      Path target = artefactDir(targetRoot, type, id);
+      FileUtils.deleteRecursively(target);
+      List<Path> paths;
+      try (Stream<Path> stream = Files.walk(source)) {
+        paths = stream.toList();
+      }
+      for (Path path : paths) {
+        Path copy = target.resolve(source.relativize(path));
+        if (Files.isDirectory(path)) {
+          Files.createDirectories(copy);
+        } else {
+          Files.copy(path, copy);
+        }
+      }
+      return true;
     } finally {
       lock.unlock();
     }
@@ -335,14 +400,14 @@ public class PendingChangeTracker {
   }
 
   private void deleteArtefactFiles(Path userDir, Type type, String id) throws IOException {
+    FileUtils.deleteRecursively(artefactDir(userDir, type, id));
+  }
+
+  private static Path artefactDir(Path root, Type type, String id) throws IOException {
     String safeId = ArtifactSerializer.requireSafeId(id);
-    Path artefactDir =
-        switch (type) {
-          case CHANNEL -> userDir.resolve("channels").resolve(safeId);
-          case CODE_TEMPLATE_LIBRARY -> userDir.resolve("code-templates").resolve(safeId);
-        };
-    if (Files.exists(artefactDir)) {
-      FileUtils.deleteRecursively(artefactDir);
-    }
+    return switch (type) {
+      case CHANNEL -> root.resolve("channels").resolve(safeId);
+      case CODE_TEMPLATE_LIBRARY -> root.resolve("code-templates").resolve(safeId);
+    };
   }
 }

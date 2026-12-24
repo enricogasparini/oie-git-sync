@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -396,6 +397,25 @@ class PendingChangeTrackerTest {
             assertEquals(2, remaining.getChanges().get(0).getRevision());
             assertTrue(Files.exists(
                     repoRoot.resolve(".gitsync-pending/alice/channels/ch-1/channel.xml")));
+        }
+
+        @Test
+        void aFailedSaveKeepsTheEarlierPendingCopyWhole() throws Exception {
+            Path copy = repoRoot.resolve(".gitsync-pending/alice/channels/ch-1/channel.xml");
+            tracker.recordModify("alice", modifyChannel("ch-1", "v1", 1), userDir -> {
+                Files.createDirectories(userDir.resolve("channels/ch-1"));
+                Files.writeString(userDir.resolve("channels/ch-1/channel.xml"), "<v1/>");
+            });
+
+            assertThrows(java.io.IOException.class, () -> tracker.recordModify(
+                    "alice", modifyChannel("ch-1", "v2", 2), userDir -> {
+                        Files.createDirectories(userDir.resolve("channels/ch-1"));
+                        Files.writeString(userDir.resolve("channels/ch-1/channel.xml"), "<v");
+                        throw new java.io.IOException("disk full");
+                    }));
+
+            assertEquals("<v1/>", Files.readString(copy));
+            assertEquals(1, tracker.getPending("alice").getChanges().get(0).getRevision());
         }
 
         @Test

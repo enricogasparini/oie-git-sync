@@ -21,7 +21,9 @@ import java.util.List;
 import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.api.errors.GitAPIException;
 import org.eclipse.jgit.api.errors.TransportException;
+import org.eclipse.jgit.lib.CommitBuilder;
 import org.eclipse.jgit.lib.ObjectId;
+import org.eclipse.jgit.lib.PersonIdent;
 import org.eclipse.jgit.lib.RefUpdate;
 import org.eclipse.jgit.lib.Repository;
 import org.eclipse.jgit.lib.StoredConfig;
@@ -704,8 +706,12 @@ class GitRepoManagerTest {
         }
 
         private void setRemoteBranch(String commit) throws Exception {
+            setRemoteBranch(BRANCH, commit);
+        }
+
+        private void setRemoteBranch(String branchName, String commit) throws Exception {
             try (Git bare = Git.open(bareRepo.toFile())) {
-                RefUpdate update = bare.getRepository().updateRef("refs/heads/" + BRANCH);
+                RefUpdate update = bare.getRepository().updateRef("refs/heads/" + branchName);
                 update.setNewObjectId(ObjectId.fromString(commit));
                 update.forceUpdate();
             }
@@ -1067,9 +1073,182 @@ class GitRepoManagerTest {
             IOException ex = assertThrows(IOException.class, () -> commitFile("two.txt"));
 
             assertTrue(ex.getMessage().contains("'" + BRANCH + "' is damaged"), ex.getMessage());
+            assertTrue(ex.getMessage().contains("first copy"), ex.getMessage());
             assertNull(remoteTip(BRANCH));
             assertNotNull(mgr.commitToBranch("gitsync/bob/2026-01-01",
                     writes("bob.txt", "bob"), List.of("bob.txt"), null, "Bob"));
+        }
+
+        @Test
+        void aBranchThatGotNoCommitIsDeleted() throws Exception {
+            breakPush(true);
+            assertThrows(GitAPIException.class, () -> commitFile("one.txt"));
+            assertNull(localTip(BRANCH), "The push failed");
+            breakPush(false);
+
+            assertNull(mgr.commitToBranch(BRANCH, root -> { }, List.of(), null, "Nothing"));
+            assertNull(localTip(BRANCH), "There was nothing to commit");
+        }
+
+        @Test
+        void aBranchThatExistedOrHasACommitIsNeverDeleted() throws Exception {
+            String one = commitFile("one.txt");
+            breakPush(true);
+            assertThrows(GitAPIException.class, () -> commitFile("two.txt"));
+            assertEquals(one, localTip(BRANCH));
+            assertNull(commitFile("one.txt"));
+            assertEquals(one, localTip(BRANCH));
+
+            // Someone made this branch by hand at the base tip.
+            String made = "gitsync/bob/2026-01-01";
+            try (Git git = Git.open(workingRepo.toFile())) {
+                git.branchCreate().setName(made).setStartPoint("main").call();
+            }
+            assertNull(mgr.commitToBranch(made, root -> { }, List.of(), null, "Nothing"));
+            assertEquals(remoteTip("main"), localTip(made));
+        }
+
+        @Test
+        void aFailedFirstPushDoesNotBringBackACommitRemovedFromTheBase() throws Exception {
+            String clean = remoteTip("main");
+            pushFromAnotherClone("main", "secret.txt", "dummy");
+            breakPush(true);
+            assertThrows(GitAPIException.class, () -> commitFile("one.txt"));
+            breakPush(false);
+            assertBuiltOnRewrittenBase(clean);
+        }
+
+        @Test
+        void anEmptyCommitDoesNotBringBackACommitRemovedFromTheBase() throws Exception {
+            String clean = remoteTip("main");
+            pushFromAnotherClone("main", "secret.txt", "dummy");
+            assertNull(mgr.commitToBranch(BRANCH, root -> { }, List.of(), null, "Nothing"));
+            assertBuiltOnRewrittenBase(clean);
+        }
+
+        @Test
+        void aBranchLeftWithNoCommitByAStoppedProcessHoldsNoWork() throws Exception {
+            String clean = remoteTip("main");
+            pushFromAnotherClone("main", "secret.txt", "dummy");
+            mgr.fetchAndReset();
+            // What a process that stops between creating the branch and committing leaves behind.
+            try (Git git = Git.open(workingRepo.toFile())) {
+                git.checkout().setCreateBranch(true).setName(BRANCH).call();
+                StoredConfig config = git.getRepository().getConfig();
+                config.setString("branch", BRANCH, "oieGitSyncStart", localTip(BRANCH));
+                config.save();
+            }
+            assertBuiltOnRewrittenBase(clean);
+        }
+
+        private void assertBuiltOnRewrittenBase(String clean) throws Exception {
+            setRemoteBranch("main", clean);
+            assertEquals(commitFile("one.txt"), remoteTip(BRANCH));
+            assertEquals(clean, remoteTip(BRANCH + "~1"));
+            assertFalse(remoteBranchHasFile(BRANCH, "secret.txt"));
+        }
+
+        @Test
+        void aFailedFirstPushToTheWrongRepositoryLeavesNothingForTheRightOne(
+                @TempDir Path rightRemote) throws Exception {
+            breakPush(true);
+            assertThrows(GitAPIException.class, () -> commitFile("one.txt"));
+            breakPush(false);
+            seedBareRemote(rightRemote);
+            String rightBase;
+            try (Git right = Git.open(rightRemote.toFile())) {
+                // A second root, so that the two repositories share no history.
+                Repository repo = right.getRepository();
+                try (var inserter = repo.newObjectInserter()) {
+                    CommitBuilder root = new CommitBuilder();
+                    root.setTreeId(repo.resolve("refs/heads/main^{tree}"));
+                    root.setAuthor(new PersonIdent("right", "right@example.com"));
+                    root.setCommitter(root.getAuthor());
+                    root.setMessage("right repository");
+                    ObjectId id = inserter.insert(root);
+                    inserter.flush();
+                    RefUpdate update = repo.updateRef("refs/heads/main");
+                    update.setNewObjectId(id);
+                    update.forceUpdate();
+                    rightBase = id.getName();
+                }
+            }
+            mgr.close();
+            mgr.init(rightRemote.toUri().toString());
+
+            commitFile("one.txt");
+
+            try (Git right = Git.open(rightRemote.toFile())) {
+                assertEquals(rightBase, right.getRepository()
+                        .resolve("refs/heads/" + BRANCH + "~1").getName());
+            }
+        }
+
+        @Test
+        void theNewRemoteUrlIsSavedOnlyAfterTheOldTrackingBranchesAreGone(@TempDir Path newRemote)
+                throws Exception {
+            commitFile("one.txt");
+            String oldUrl = bareRepo.toUri().toString();
+            String newUrl = seedBareRemote(newRemote);
+            Path lock = workingRepo.resolve(".git/refs/remotes/origin/" + BRANCH + ".lock");
+            Files.createFile(lock);
+            mgr.close();
+
+            assertThrows(Exception.class, () -> mgr.init(newUrl));
+
+            assertFalse(mgr.isInitialised(), "Nothing may go to the old remote");
+            try (Git git = Git.open(workingRepo.toFile())) {
+                assertEquals(oldUrl, git.getRepository().getConfig()
+                        .getString("remote", "origin", "url"));
+            }
+
+            Files.delete(lock);
+            mgr.init(newUrl);
+            commitFile("two.txt");
+            try (Git bare = Git.open(newRemote.toFile())) {
+                assertNotNull(bare.getRepository().resolve("refs/heads/" + BRANCH + ":one.txt"));
+            }
+        }
+
+        @Test
+        void aRecordOfAnUnknownCommitDoesNotCondemnAHealthyBranch() throws Exception {
+            commitFile("one.txt");
+            mgr.setPushEnabled(false);
+            commitFile("two.txt");
+            mgr.setPushEnabled(true);
+            try (Git git = Git.open(workingRepo.toFile())) {
+                StoredConfig config = git.getRepository().getConfig();
+                config.setString("branch", BRANCH, "oieGitSyncPushed",
+                        "1234567890123456789012345678901234567890 " + bareRepo.toUri());
+                config.save();
+            }
+            assertEquals(commitFile("three.txt"), remoteTip(BRANCH));
+            assertTrue(remoteBranchHasFile(BRANCH, "two.txt"));
+        }
+
+        @Test
+        void aPinnedImportWithNoRemoteKeepsLaterBaseCommits(@TempDir Path localOnly)
+                throws Exception {
+            GitRepoManager local = new GitRepoManager(localOnly);
+            local.setBranch("main");
+            local.init(null);
+            try (Git git = Git.open(localOnly.toFile())) {
+                Files.writeString(localOnly.resolve("README.md"), "seed");
+                git.add().addFilepattern("README.md").call();
+                String pin = git.commit().setMessage("seed").call().getName();
+                String later = local.commitToBranch(
+                        "main", writes("one.txt", "one"), List.of("one.txt"), null, "One");
+
+                assertEquals(pin, local.fetchAndReset(pin));
+                assertFalse(Files.exists(localOnly.resolve("one.txt")));
+
+                assertEquals(later, git.getRepository().resolve("refs/heads/main").getName());
+                assertEquals(later, local.fetchAndReset());
+                assertTrue(Files.exists(localOnly.resolve("one.txt")));
+                assertEquals("main", local.getCurrentBranch());
+            } finally {
+                local.close();
+            }
         }
 
         private void deleteLocalObject(String hash) throws Exception {

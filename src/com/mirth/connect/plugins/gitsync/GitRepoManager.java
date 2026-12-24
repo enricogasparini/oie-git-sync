@@ -59,6 +59,12 @@ public class GitRepoManager {
    */
   private static final String PUSHED_KEY = "oieGitSyncPushed";
 
+  /**
+   * Key in the branch's section of the local Git config. It records the commit that the plugin made
+   * the branch from. A branch still at that commit holds no work.
+   */
+  private static final String START_KEY = "oieGitSyncStart";
+
   private final ReentrantLock gitLock = new ReentrantLock(true);
   private final Path repoPath;
 
@@ -94,7 +100,17 @@ public class GitRepoManager {
 
         // Ensure remote is configured (may have been added after initial init)
         if (remoteUrl != null && !remoteUrl.isBlank()) {
-          ensureRemote(remoteUrl);
+          try {
+            ensureRemote(remoteUrl);
+          } catch (GitAPIException
+              | IOException
+              | java.net.URISyntaxException
+              | RuntimeException e) {
+            // Stay uninitialised, so that nothing goes to the old remote.
+            git.close();
+            git = null;
+            throw e;
+          }
         }
       } else if (remoteUrl != null && !remoteUrl.isBlank()) {
         logger.info("Cloning from {} to {}", sanitiseUrl(remoteUrl), repoPath);
@@ -198,6 +214,7 @@ public class GitRepoManager {
         fetchAndPrune();
       }
 
+      boolean existed = git.getRepository().exactRef("refs/heads/" + targetBranch) != null;
       String hash;
       try {
         hash =
@@ -212,6 +229,9 @@ public class GitRepoManager {
       } catch (GitAPIException | IOException | RuntimeException e) {
         try {
           checkoutBaseBranch();
+          if (!existed) {
+            deleteUnusedBranch(targetBranch);
+          }
         } catch (GitAPIException | IOException | RuntimeException restore) {
           logger.error("Could not return to the base branch after a failed commit", restore);
           e.addSuppressed(restore);
@@ -221,6 +241,9 @@ public class GitRepoManager {
 
       // Step 8: return to base branch
       checkoutBaseBranch();
+      if (!existed) {
+        deleteUnusedBranch(targetBranch);
+      }
       return hash;
     } finally {
       gitLock.unlock();
@@ -382,6 +405,34 @@ public class GitRepoManager {
   }
 
   /**
+   * Deletes a branch that the current call created, if it is still at the commit it was made from.
+   * A branch with any commit of its own stays. A failure is harmless, because the start record also
+   * marks the branch as holding no work.
+   */
+  private void deleteUnusedBranch(String branchName) {
+    try {
+      Repository repo = git.getRepository();
+      ObjectId start = startTip(branchName);
+      Ref local = repo.exactRef("refs/heads/" + branchName);
+      if (start == null || local == null || !start.equals(local.getObjectId())) {
+        return;
+      }
+      RefUpdate delete = repo.updateRef(local.getName());
+      delete.setExpectedOldObjectId(start);
+      delete.setForceUpdate(true);
+      RefUpdate.Result result = delete.delete();
+      if (result != RefUpdate.Result.FORCED) {
+        throw new IOException("Delete returned " + result);
+      }
+      StoredConfig config = repo.getConfig();
+      config.unsetSection("branch", branchName);
+      config.save();
+    } catch (IOException | RuntimeException e) {
+      logger.warn("Could not delete unused branch {}", LogSanitiser.clean(branchName), e);
+    }
+  }
+
+  /**
    * Callback interface for applying file operations during a branch commit. The callback runs while
    * the repository is checked out on the target branch, with the lock held, just before staging.
    */
@@ -440,6 +491,12 @@ public class GitRepoManager {
     return parts.length == 2 && parts[1].equals(remoteUrl()) && ObjectId.isId(parts[0])
         ? ObjectId.fromString(parts[0])
         : null;
+  }
+
+  /** Returns the commit that the plugin made this branch from, or null if there is no record. */
+  private ObjectId startTip(String branchName) {
+    String value = git.getRepository().getConfig().getString("branch", branchName, START_KEY);
+    return value != null && ObjectId.isId(value) ? ObjectId.fromString(value) : null;
   }
 
   private String remoteUrl() {
@@ -532,11 +589,11 @@ public class GitRepoManager {
               + branchName
               + "' is damaged: "
               + e.getMessage()
-              + ". Delete it in "
+              + ". Commits made with push off may exist only on that branch, so first copy "
               + repoPath
-              + " with 'git update-ref -d refs/heads/"
+              + ". Then delete the branch with 'git update-ref -d refs/heads/"
               + branchName
-              + "', then commit again. Your changes stay pending",
+              + "' and commit again. The changes in this commit stay pending",
           e);
     }
 
@@ -548,8 +605,14 @@ public class GitRepoManager {
             shortHash(local.getName()),
             shortHash(start.getName()));
       }
-      git.branchCreate().setName(branchName).setStartPoint(start.getName()).setForce(true).call();
       StoredConfig config = repo.getConfig();
+      boolean onRemote = repo.exactRef("refs/remotes/" + remoteName + "/" + branchName) != null;
+      if (local == null || !onRemote) {
+        // Recorded first, so that a stop at any point leaves a branch known to hold no work.
+        config.setString("branch", branchName, START_KEY, start.getName());
+        config.save();
+      }
+      git.branchCreate().setName(branchName).setStartPoint(start.getName()).setForce(true).call();
       if (config.getString("branch", branchName, PUSHED_KEY) != null) {
         config.unset("branch", branchName, PUSHED_KEY);
         config.save();
@@ -565,13 +628,16 @@ public class GitRepoManager {
    * never combines or replays history: if that would be needed, throws.
    */
   private ObjectId chooseStart(String branchName, ObjectId local) throws IOException {
-    if (local != null && !hasRemote()) {
+    if (local == null || local.equals(startTip(branchName))) {
+      return remoteTip(branchName);
+    }
+    if (!hasRemote()) {
       return local;
     }
     // If the remote branch is gone, it was merged and deleted, or never pushed.
     ObjectId remote = remoteTip(branchName);
     ObjectId pushed = pushedTip(branchName);
-    if (local == null || local.equals(pushed) || contains(remote, local)) {
+    if (local.equals(pushed) || contains(remote, local)) {
       return remote;
     }
 
@@ -581,7 +647,11 @@ public class GitRepoManager {
     }
     boolean onRemote =
         git.getRepository().exactRef("refs/remotes/" + remoteName + "/" + branchName) != null;
-    boolean remoteKeptItsCommits = pushed == null || contains(remote, pushed);
+    // A record of a commit that the clone does not have proves nothing, so ignore it.
+    boolean remoteKeptItsCommits =
+        pushed == null
+            || !git.getRepository().getObjectDatabase().has(pushed)
+            || contains(remote, pushed);
     if (remoteKeptItsCommits && (!onRemote || contains(local, remote))) {
       return local;
     }
@@ -779,7 +849,12 @@ public class GitRepoManager {
           throw new IOException(
               "Commit '" + targetCommitHash + "' could not be resolved in the local repository");
         }
-        git.reset().setMode(ResetCommand.ResetType.HARD).setRef(target.getName()).call();
+        if (git.getRepository().exactRef("refs/remotes/" + remoteName + "/" + branch) != null) {
+          git.reset().setMode(ResetCommand.ResetType.HARD).setRef(target.getName()).call();
+        } else {
+          // Only the local base branch holds its commits, so leave it where it is.
+          git.checkout().setName(target.getName()).call();
+        }
         logger.info("Reset working tree to pinned commit {}", shortHash(target.getName()));
         return target.getName();
       }
@@ -1038,26 +1113,36 @@ public class GitRepoManager {
       StoredConfig config = git.getRepository().getConfig();
       String existingUrl = config.getString("remote", remoteName, "url");
       if (!remoteUrl.equals(existingUrl)) {
+        // The tracking branches describe the old remote. Left in place, they would make local
+        // commits look as if the new remote had held them. Delete them before saving the URL, so
+        // that a stop in between repeats this at the next start.
+        if (!sanitiseUrl(remoteUrl).equals(sanitiseUrl(existingUrl))) {
+          deleteTrackingBranches();
+        }
         config.setString("remote", remoteName, "url", remoteUrl);
         config.save();
-        // The tracking branches describe the old remote. Left in place, they would make local
-        // commits
-        // look as if the new remote had held them.
-        if (!sanitiseUrl(remoteUrl).equals(sanitiseUrl(existingUrl))) {
-          for (Ref stale :
-              git.getRepository()
-                  .getRefDatabase()
-                  .getRefsByPrefix("refs/remotes/" + remoteName + "/")) {
-            RefUpdate delete = git.getRepository().updateRef(stale.getName(), true);
-            delete.setForceUpdate(true);
-            delete.delete();
-          }
-        }
         logger.info("Updated remote '{}' URL", remoteName);
       }
     } else {
       git.remoteAdd().setName(remoteName).setUri(new URIish(remoteUrl)).call();
       logger.info("Added remote '{}'", remoteName);
+    }
+  }
+
+  private void deleteTrackingBranches() throws IOException {
+    Repository repo = git.getRepository();
+    String prefix = "refs/remotes/" + remoteName + "/";
+    for (Ref stale : repo.getRefDatabase().getRefsByPrefix(prefix)) {
+      RefUpdate delete = repo.updateRef(stale.getName(), true);
+      delete.setForceUpdate(true);
+      RefUpdate.Result result = delete.delete();
+      if (repo.exactRef(stale.getName()) != null) {
+        throw new IOException(
+            "Could not change the remote URL, because deleting "
+                + stale.getName()
+                + " returned "
+                + result);
+      }
     }
   }
 }
