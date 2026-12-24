@@ -5,7 +5,7 @@ audience: OIE administrators and pipeline engineers, looking up a setting, role,
 
 # Git Sync reference
 
-This page lists the facts about the plugin for the Open Integration Engine (OIE). For steps, see [Use Git Sync](using-git-sync.md) and [Promote from a pipeline](promotion.md).
+This page lists the facts about the plugin for the Open Integration Engine (OIE). For steps, see [Use Git Sync](using-git-sync.md) and [Promote from a pipeline](promotion.md). For errors, see [Troubleshooting](troubleshooting.md).
 
 ## Settings in the panel
 
@@ -97,7 +97,7 @@ Every endpoint is under `/api/extensions/gitsync/` and needs an OIE login.
 | GET | `/pending?username=X` | View Status | Pending changes for one user (current user if omitted) |
 | POST | `/pending/commit?username=X&message=Y` | Manage Settings | Commits the user's pending changes to their feature branch |
 | POST | `/pending/discard?username=X` | Manage Settings | Discards the user's pending changes |
-| POST | `/_sync` | Manage Settings | Snapshot: exports every artefact to a `gitsync/fullsync/{date}` branch |
+| POST | `/_sync` | Manage Settings | Snapshot: exports every artefact to a `gitsync/fullsync/{date}` branch, or commits nothing if one fails |
 | GET | `/log?limit=50` | View Status | Recent sync log entries. The plugin keeps the last 500 until OIE restarts |
 | POST | `/_testConnection` | Manage Settings | Tests the connection to the remote |
 | POST | `/_resetLocalRepo` | Manage Settings | Deletes the local clone and every pending change, then clones again |
@@ -109,8 +109,8 @@ Every endpoint is under `/api/extensions/gitsync/` and needs an OIE login.
 | Field | Type | Default | Description |
 |---|---|---|---|
 | `commitHash` | string | Tip of the base branch | Commit to promote from. The plugin resets the working tree to it, so the imported content matches the commit exactly. The request fails if the commit does not exist |
-| `deploy` | boolean | `false` | Deploys the imported channels afterwards |
-| `overwrite` | boolean | `true` | Overwrites channels that someone modified on the target. **Always send this field**, because an XML request that leaves it out arrives as `false`. With `false`, the result reports the skipped channels as errors and does not deploy them |
+| `deploy` | boolean | `false` | Deploys the channels that imported, even if the result has errors for other artefacts |
+| `overwrite` | boolean | `true` | Replaces what the target holds. **Always send this field**, because an XML request that leaves it out arrives as `false`. `false` does not protect channels, so an import still overwrites edits made there. If a changed library, code template or channel group has different content and a different revision number on the target, `false` makes the import fail and import none of that type |
 | `channelIds` | set | None | Channels to promote. None means all changed channels. It filters channels only, so changed libraries, groups, global scripts and the configuration map still import in full |
 | `dryRun` | boolean | `false` | Previews without applying |
 | `fresh` | boolean | `false` | Recovery mode: ignores `lastPromotedCommit` and imports everything in the commit. **Restore from Main** uses it |
@@ -144,14 +144,16 @@ The example leaves out some fields. Each record also has the artefact ID and typ
 | Artefact | Engine call | What happens on the target |
 |---|---|---|
 | Channels | `ChannelController.updateChannel` | Keeps the target's metadata (enabled state and pruning settings) and tags, so promoting does not re-enable a channel that someone disabled there |
-| Code template libraries | `CodeTemplateController.updateLibrariesAndTemplates` | Merges with the target's unchanged libraries, so a partial promotion never deletes them. Removes a template that a changed library no longer has in Git. Skips a template file without code, adds a warning and keeps any copy on the target |
+| Code template libraries | `CodeTemplateController.updateLibrariesAndTemplates` | Merges with the target's unchanged libraries, so a partial promotion never deletes them. Removes a template that a changed library no longer has in Git, unless it moved to another library. Reports an error if `library.xml` lists a template that has no file. Skips a template file without code, adds a warning and keeps any copy on the target |
 | Channel groups | `ChannelController.updateChannelGroups` | Merges with the target's unchanged groups |
 | Global scripts | `ScriptController.setGlobalScripts` | Replaces all four if any changed. A script file missing from Git blanks that script |
 | Configuration map | `ConfigurationController.setConfigurationProperties` | Adds new keys with empty values and the template's comments. Never overwrites an existing value |
 
 An incremental import removes a channel, library or group that Git no longer has. An import with no `lastPromotedCommit`, or with `fresh`, removes none of them.
 
-The configuration map imports only when something else changed too. If its merge fails, the result has a warning and the promotion still counts as a success.
+The import also removes nothing of a type if it cannot read a changed artefact of that type from Git. For libraries and groups, it then imports none of that type either.
+
+The configuration map imports only when something else changed too. If its merge fails, the promotion fails.
 
 ## Git repository layout
 

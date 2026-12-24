@@ -1,6 +1,6 @@
 ---
 type: how-to
-audience: OIE administrators and channel developers, who need to set up a node, move changes to and from Git or fix a problem
+audience: OIE administrators and channel developers, who need to set up a node, move changes to and from Git or recover a server
 ---
 
 # Use Git Sync
@@ -16,7 +16,7 @@ This guide covers the work you do in the admin console of the Open Integration E
 | Keep a channel out of Git | [Exclude channels from Git](#exclude-channels-from-git) |
 | Audit edits on production | [Track manual edits on production](#track-manual-edits-on-production) |
 | Rebuild a server or its clone | [Recover a node](#recover-a-node) |
-| Understand an error | [Fix a problem](#fix-a-problem) |
+| Understand an error | [Troubleshooting](troubleshooting.md) |
 
 ## Set up a node
 
@@ -68,6 +68,8 @@ The commit author is the OIE user's first name, last name and email. A user with
 
 With push on, a commit that succeeds is on the remote. If the push fails or the remote rejects it, you get an error. The plugin undoes the commit and your changes stay pending, so you can commit them again or discard them.
 
+A commit also stops, and keeps your changes pending, if the plugin has no complete copy of one. It does the same if OIE returns older code than you saved.
+
 With push off, every commit stays in the local clone. After you turn push on, the next commit to a branch publishes that branch only.
 
 The default branch pattern includes the date, so today's commit does not publish a branch left over from yesterday. Push that one from the clone with Git.
@@ -92,14 +94,14 @@ Snapshots ignore the pattern. Every server that takes one on the same day uses t
 
 Click **Snapshot to Git** to fill a new Git repository, or to capture the current state of OIE. The base branch must already have a commit, such as one that adds a README. The export goes to `gitsync/fullsync/{date}`.
 
-A snapshot also removes from that branch any channel, library, group or script that OIE no longer has. It stops, and exports nothing, if the server cannot load its code templates or holds one without code.
+A snapshot also removes from that branch any channel, library, group or script that OIE no longer has. If any artefact fails to export, the snapshot commits nothing and the error names each one.
 
 ## Import from Git
 
 1. Click **Import from Git**. The plugin fetches the base branch and lists what would change.
-2. Review the preview. `REMOVE` means that Git no longer has the artefact, so the import deletes it from this node.
-3. Tick **Deploy channels after import** if you want the plugin to deploy them.
-4. Click **Apply**. The import overwrites any local edits to the listed items. The import skips any code template that has no code in Git, and warns you in the result but not in the preview.
+2. Review the preview. `REMOVE` means that Git no longer has the artefact, so the import deletes it from this node. Any errors and warnings appear below the list.
+3. Tick **Deploy channels after import** if you want the plugin to deploy them. It deploys the channels that imported, even if another part of the import failed.
+4. Click **Apply**. The import overwrites any local edits to the listed items. It skips any code template that has no code in Git.
 5. Set a value for any new configuration map keys, which arrive empty.
 
 ## Exclude channels from Git
@@ -134,27 +136,3 @@ The node role must be `BOTH` or `CONTRIBUTOR`, because a `RECEIVER` node records
 | The local clone is stale or corrupt | **Reset Local Repo** | Deletes the local clone and clones it again. **It discards the pending changes of every user**, and any commit that never reached the remote |
 
 **Reset Local Repo** also deletes `.gitsync-ignore`, unless the base branch contains it.
-
-## Fix a problem
-
-| What you see | Cause and fix |
-|---|---|
-| State is `Enabled (repo not initialised)` | The clone failed, or the existing one did not open, when the plugin started. Check the server log, remote URL and credentials, then save the settings again |
-| `Base branch '...' does not exist locally or on remote` | The remote has no such branch. Create it with at least one commit, or correct **Base Branch** |
-| A commit fails after several push attempts | Your changes stay pending. Fix the connection or token, then commit again |
-| `Remote did not accept` | The remote rejected the push. Look for branch protection rules on the remote, then commit again |
-| `has commits that never reached the remote, and the remote branch has changed since` | Run the `git branch -m` command from the message in the local clone, then commit again. The renamed branch keeps the old commits |
-| `could not be undone` | The push failed and its commit is still on the local branch. The next commit to that branch publishes it, **even if you discard the pending changes** |
-| `is damaged` | Git data is missing from the local branch. **First copy the local clone**, because commits made with push off may exist only on that branch. Then run the `git update-ref -d` command from the message, which deletes the branch, and commit again |
-| `Cannot commit code template library` | The pending copy lacks template code, and the plugin could not load it from OIE. Save the library again and retry, or discard your pending changes |
-| `was saved during the commit` | Someone saved the library while the commit ran. Commit again |
-| `has no code on this server` | OIE holds a template with an ID but no code, so the snapshot or commit stops. Restore the code of that template on this server, then try again |
-| `has no code in Git` | The import skipped that template and left any copy on this server as it is. [Repair the file in Git](upgrading.md#repair-git-and-the-targets), then import again |
-| `Cannot commit to the base branch` | Push is off and the branch pattern gives the base branch. Change the pattern or turn push on |
-| `has no remote called` | Someone removed or renamed the remote in the local clone. Save the settings again, which adds it back |
-| A promotion returns 403 and the server log says it could not decrypt the API key | [Set the `apiKey` property](reference.md#properties-the-panel-does-not-show) again |
-| An import reports errors | The next import tries the failed artefacts again. Fix the cause and import again |
-| `No changes detected since last promotion` | Git has nothing new. This also appears when only the configuration map template changed |
-| `storing credential unencrypted` in the server log | OIE had not finished starting. Save the settings again with the credential entered |
-| `Failed to decrypt stored credential` in the server log | Enter the credential again in **Settings > Git Sync** |
-| State is `Unknown` | The console could not read the plugin status. Check that OIE loaded the plugin |

@@ -13,6 +13,8 @@ The call can also deploy the channels, which starts them with the new configurat
 
 **A promotion also deletes.** It removes any channel, library or group that someone deleted in Git since the last promotion, and a pipeline gets no confirmation prompt. The [preview](#preview-the-change) shows these as `REMOVE` records.
 
+If the target cannot read a changed channel, library or group from Git, it removes nothing of that type and reports an error.
+
 ## Before you start
 
 - Set up the target with the same remote URL, base branch and credentials as the source, as in [Set up a node](using-git-sync.md#set-up-a-node).
@@ -33,11 +35,18 @@ curl -X POST https://prod-oie:8443/api/extensions/gitsync/promote/preview \
   </promotionRequest>'
 ```
 
-Check `<warnings>` in the response too. It names each code template that has no code in Git, which a promotion skips, leaving any copy on the target as it is.
+**Check `<errors>` as well as the records**, because a preview can also return `<success>false</success>`. It reports each changed file that the target cannot read from Git.
+
+The `<warnings>` element names each code template that has no code in Git, which a promotion skips, leaving any copy on the target as it is.
 
 These warnings do not make a promotion fail. Before you promote again, [repair the files in Git](upgrading.md#repair-git-and-the-targets).
 
 ## Promote
+
+Check what `overwrite` and `deploy` do before you send the request:
+
+- **`overwrite` set to `false` does not protect channels.** The import still replaces channel edits made on the target. It also fails for any changed library, code template or channel group whose revision number differs on the target, even if nobody edited it there.
+- **`deploy` set to `true` does not wait for a clean import.** The target deploys the channels that imported, even if another part of the import failed.
 
 This call imports the changes and deploys the channels:
 
@@ -60,7 +69,7 @@ The endpoint also accepts the fully qualified element name, `<com.mirth.connect.
 
 Look for `<success>true</success>` in the response, because a promotion that reports errors can still return HTTP 200. Both examples below do this.
 
-After an error, fix the cause and promote again. The target remembers the last commit that imported cleanly, so the next run retries the failed artefacts.
+After an error, fix the cause with the help of [Troubleshooting](troubleshooting.md#imports-and-promotions), then promote again. The target remembers the last commit that imported cleanly, so the next run retries the failed artefacts.
 
 ## Example: GitHub Actions
 

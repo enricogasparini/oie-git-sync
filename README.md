@@ -29,8 +29,9 @@ A **sole developer** writes and maintains this plugin, and publishes it mainly f
 
 | Page | Use it to |
 |---|---|
-| [Use Git Sync](docs/using-git-sync.md) | Set up a node, commit changes, import from Git, recover a node or fix a problem |
+| [Use Git Sync](docs/using-git-sync.md) | Set up a node, commit changes, import from Git or recover a node |
 | [Promote from a pipeline](docs/promotion.md) | Import approved changes from GitHub Actions or Azure DevOps |
+| [Troubleshooting](docs/troubleshooting.md) | Find the cause of an error message and fix it |
 | [Reference](docs/reference.md) | Look up a setting, node role, permission, endpoint or file in the Git repository |
 | [Upgrade from 1.0.1 or earlier](docs/upgrading.md) | Upgrade the plugin, then check and repair code templates in Git |
 | [Security policy](SECURITY.md) | Report a vulnerability, or harden a deployment |
@@ -94,7 +95,7 @@ An import never adds to the pending changes, which prevents circular commits.
 |---|---|
 | Some changes need a snapshot | OIE gives plugins no signal when someone saves global scripts, channel groups or the configuration map. The plugin exports those only through **Snapshot to Git**, and never lists them as pending changes |
 | Saving the panel clears hidden settings | The panel does not show [some properties](docs/reference.md#properties-the-panel-does-not-show), including the promotion API key. Saving the panel removes them |
-| Commits made with push off exist only in the local clone | After you turn push on, the plugin publishes a branch with the [next commit to it](docs/using-git-sync.md#when-commits-reach-the-remote). **Reset Local Repo** deletes them |
+| Commits made with push off exist only in the local clone | See [when commits reach the remote](docs/using-git-sync.md#when-commits-reach-the-remote). **Reset Local Repo** deletes them |
 | Channel edits from different servers do not combine | See [Share a branch between servers](docs/using-git-sync.md#share-a-branch-between-servers) before you point more than one contributor node at the same repository |
 | Single node only | OIE does not currently support clustering. If it did, the plugin would need a designated sync primary or distributed locking |
 | One console connection at a time | The Mirth admin client uses a global static `PlatformUI.MIRTH_FRAME` reference. If a launcher such as Ballista runs several server connections in the same JVM, they may share client state. Avoid having two open at once, or use a launcher that starts a fresh JVM for each connection, such as OpenWebStart or direct `javaws` |
