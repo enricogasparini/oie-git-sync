@@ -15,7 +15,7 @@ Versions up to 1.0.1 of the plugin for the Open Integration Engine (OIE) had two
 1. Install the new version on each OIE server, as in [Installation](../README.md#installation).
 2. Do not import on any server until you have checked Git. The new version skips a template without code, but an older one removes the code from the target.
 
-3. If a script changes the settings, check it against [the new rules](#check-scripts-that-change-settings).
+3. If a script changes the settings or promotes, check it against [the new rules](#check-your-scripts).
 
 You can keep your pending changes. The new version loads each pending library from OIE again before it commits, and refuses the commit if any code is missing.
 
@@ -43,13 +43,15 @@ Once you revoke the old values, those copies no longer give access.
 
 Earlier documents said that OIE encrypts the passwords in channels. **It does not**, so a password typed into a connector is in Git in clear. Change each such password, then [move it to the configuration map](../SECURITY.md#passwords-in-channels).
 
-## Check scripts that change settings
+## Check your scripts
 
 | Before | Now |
 |---|---|
 | A property that a save left out returned to its default | It keeps its value. Send it empty to clear it |
 | An empty `credentialPassword` kept the stored credential | It clears the credential. Leave the property out to keep it |
 | Saving the panel removed the API key | The key stays, so console imports now ask for it |
+| `commitHash` in a promotion could be a branch name, a short hash or an unmerged commit | It must be the full hash of a commit on the base branch |
+| An unknown `nodeRole` counted as `BOTH` | The plugin refuses the save |
 | A script could set a secret with the other properties | It still can, but the event log records the value. Use [the separate operations](reference.md#set-the-credential-and-the-api-key) |
 
 If you use an access-control extension, the plugin now registers the Promote permission. Give it to the accounts that promote, and check that they can still do so.

@@ -223,6 +223,7 @@ class SettingsSaveTest {
         extensions.setPluginProperties("Git Sync", settings, false);
         plugin.init(settings);
         plugin.start();
+        plugin.awaitClone();
     }
 
     /** Sends a call through the engine's handler, which authorises and audits it. */
@@ -268,6 +269,7 @@ class SettingsSaveTest {
         GitSyncProperties.REMOTE_NAME, "upstream",
         GitSyncProperties.PUSH_RETRY_COUNT, "7",
         GitSyncProperties.PUSH_RETRY_DELAY_MS, "9",
+        GitSyncProperties.REMOTE_TIMEOUT_SECONDS, "11",
         "someFutureSetting", "kept"
     };
 
@@ -416,6 +418,22 @@ class SettingsSaveTest {
     }
 
     @Test
+    void refusesARoleThatDoesNotExist() throws Throwable {
+        start(HIDDEN);
+        assertThrows(MirthApiException.class,
+                () -> save(true, GitSyncProperties.NODE_ROLE, "RECIEVER"));
+        assertEquals("BOTH", table.get(GitSyncProperties.NODE_ROLE));
+        save(true, GitSyncProperties.NODE_ROLE, "receiver");
+        assertEquals(NodeRole.RECEIVER, plugin.getNodeRole());
+    }
+
+    @Test
+    void aLogRequestWithANegativeLimitGetsNothing() throws Throwable {
+        start();
+        assertEquals(List.of(), gitSync("getSyncLog", -1));
+    }
+
+    @Test
     void reportsThatTheDatabaseRefusedTheSettings() throws Throwable {
         start();
         doAnswer(call -> {
@@ -550,6 +568,15 @@ class SettingsSaveTest {
                 + "dummy-token,HTTPS_TOKEN",
         "https://alice:100%dummy-token@h.invalid/r.git,,,https://h.invalid/r.git,alice,"
                 + "100%dummy-token,HTTPS_TOKEN",
+        // A password with a slash in it, and valid URLs that look a little like one.
+        "https://alice:dummy-token/x@h.invalid/r.git,,,https://h.invalid/r.git,alice,"
+                + "dummy-token/x,HTTPS_TOKEN",
+        "ssh://git:pa/dummy-token@h.invalid/r.git,,,ssh://git@h.invalid/r.git,,,NONE",
+        "https://h.invalid:8443/a@b.git,,,https://h.invalid:8443/a@b.git,,,NONE",
+        "https://h.invalid/a:b/c@d.git,,,https://h.invalid/a:b/c@d.git,,,NONE",
+        "https://h.invalid/r.git?a=b:c/d@e,,,https://h.invalid/r.git?a=b:c/d@e,,,NONE",
+        "https://[2001:db8::1]:8443/a@b.git,,,https://[2001:db8::1]:8443/a@b.git,,,NONE",
+        "file:///srv/a:b/c@d.git,,,file:///srv/a:b/c@d.git,,,NONE",
         // Git cannot sign in with these, so there is no credential to keep.
         "https://@h.invalid/r.git,,,https://h.invalid/r.git,,,NONE",
         "https://:@h.invalid/r.git,,,https://h.invalid/r.git,,,NONE",

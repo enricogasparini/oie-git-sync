@@ -132,9 +132,13 @@ fi
 
 if [[ "$CLEAR_OWS_CACHE" = "true" ]]; then
   echo "=== 5. clear OpenWebStart cache ==="
-  pkill -9 -f 'javaws|icedtea-web.*Boot' 2>/dev/null || true
+  # Only consoles of the test servers. A console of another server stays open.
+  IFS=' ' read -r -a CONSOLE_URLS <<< "$(prop urls https://localhost:8443)"
+  for u in "${CONSOLE_URLS[@]}"; do
+    pkill -9 -f "(javaws|icedtea-web).*${u//./\\.}/webstart" 2>/dev/null || true
+  done
   rm -rf "$HOME/.cache/icedtea-web/cache"
-  echo "    purged ~/.cache/icedtea-web/cache and killed any running javaws"
+  echo "    purged ~/.cache/icedtea-web/cache and closed the consoles of the test servers"
 else
   echo "=== 5. skipping OpenWebStart cache purge ==="
 fi

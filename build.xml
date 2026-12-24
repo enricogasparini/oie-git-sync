@@ -95,31 +95,38 @@
               message="JGit not found in ${lib.dir}/. Run 'ant fetch-libs' first." />
     </target>
 
+    <!-- Downloads a file unless it is already there. Waits and tries again if the host refuses, as
+         Maven Central does (HTTP 429) when a shared build machine sends too many requests. -->
+    <property name="download.pause.ms" value="20000" />
+    <macrodef name="download">
+        <attribute name="dest" />
+        <attribute name="src" />
+        <sequential>
+            <retry retrycount="5" retrydelay="${download.pause.ms}">
+                <get dest="@{dest}" src="@{src}" skipexisting="true" />
+            </retry>
+        </sequential>
+    </macrodef>
+
     <target name="fetch-libs" description="Download JGit and dependencies">
         <mkdir dir="${lib.dir}" />
-        <get dest="${lib.dir}/org.eclipse.jgit.jar"
-             src="https://repo1.maven.org/maven2/org/eclipse/jgit/org.eclipse.jgit/7.1.0.202411261347-r/org.eclipse.jgit-7.1.0.202411261347-r.jar"
-             skipexisting="true" />
-        <get dest="${lib.dir}/org.eclipse.jgit.ssh.jsch.jar"
-             src="https://repo1.maven.org/maven2/org/eclipse/jgit/org.eclipse.jgit.ssh.jsch/7.1.0.202411261347-r/org.eclipse.jgit.ssh.jsch-7.1.0.202411261347-r.jar"
-             skipexisting="true" />
-        <get dest="${lib.dir}/jsch.jar"
-             src="https://repo1.maven.org/maven2/com/jcraft/jsch/0.1.55/jsch-0.1.55.jar"
-             skipexisting="true" />
-        <get dest="${lib.dir}/slf4j-api.jar"
-             src="https://repo1.maven.org/maven2/org/slf4j/slf4j-api/2.0.16/slf4j-api-2.0.16.jar"
-             skipexisting="true" />
+        <download dest="${lib.dir}/org.eclipse.jgit.jar"
+                  src="https://repo1.maven.org/maven2/org/eclipse/jgit/org.eclipse.jgit/7.1.0.202411261347-r/org.eclipse.jgit-7.1.0.202411261347-r.jar" />
+        <download dest="${lib.dir}/org.eclipse.jgit.ssh.jsch.jar"
+                  src="https://repo1.maven.org/maven2/org/eclipse/jgit/org.eclipse.jgit.ssh.jsch/7.1.0.202411261347-r/org.eclipse.jgit.ssh.jsch-7.1.0.202411261347-r.jar" />
+        <download dest="${lib.dir}/jsch.jar"
+                  src="https://repo1.maven.org/maven2/com/jcraft/jsch/0.1.55/jsch-0.1.55.jar" />
+        <download dest="${lib.dir}/slf4j-api.jar"
+                  src="https://repo1.maven.org/maven2/org/slf4j/slf4j-api/2.0.16/slf4j-api-2.0.16.jar" />
     </target>
 
     <target name="fetch-tools" description="Download static analysis tools (Checkstyle, SpotBugs)">
         <mkdir dir="${lib.dir}" />
-        <get dest="${checkstyle.jar}"
-             src="https://github.com/checkstyle/checkstyle/releases/download/checkstyle-${checkstyle.version}/checkstyle-${checkstyle.version}-all.jar"
-             skipexisting="true" />
+        <download dest="${checkstyle.jar}"
+                  src="https://github.com/checkstyle/checkstyle/releases/download/checkstyle-${checkstyle.version}/checkstyle-${checkstyle.version}-all.jar" />
         <!-- SpotBugs ships as a zip with lib/ inside; grab the zip then unzip once. -->
-        <get dest="${lib.dir}/spotbugs-${spotbugs.version}.zip"
-             src="https://github.com/spotbugs/spotbugs/releases/download/${spotbugs.version}/spotbugs-${spotbugs.version}.zip"
-             skipexisting="true" />
+        <download dest="${lib.dir}/spotbugs-${spotbugs.version}.zip"
+                  src="https://github.com/spotbugs/spotbugs/releases/download/${spotbugs.version}/spotbugs-${spotbugs.version}.zip" />
         <condition property="spotbugs.extracted">
             <available file="${spotbugs.home}/lib/spotbugs.jar" />
         </condition>
@@ -266,46 +273,37 @@
         <!-- JUnit 5 all-in-one CLI runner. Fat jar bundles jupiter-api, jupiter-engine,
              jupiter-params, platform-console, apiguardian, opentest4j. Easiest to run
              from Ant with a <java fork="true" jar="..."> call. -->
-        <get dest="${junit.jar}"
-             src="https://repo1.maven.org/maven2/org/junit/platform/junit-platform-console-standalone/${junit.version}/junit-platform-console-standalone-${junit.version}.jar"
-             skipexisting="true" />
+        <download dest="${junit.jar}"
+                  src="https://repo1.maven.org/maven2/org/junit/platform/junit-platform-console-standalone/${junit.version}/junit-platform-console-standalone-${junit.version}.jar" />
 
         <!-- Mockito core + its three runtime deps. -->
-        <get dest="${test.lib.dir}/mockito-core-${mockito.version}.jar"
-             src="https://repo1.maven.org/maven2/org/mockito/mockito-core/${mockito.version}/mockito-core-${mockito.version}.jar"
-             skipexisting="true" />
-        <get dest="${test.lib.dir}/byte-buddy-${byte-buddy.version}.jar"
-             src="https://repo1.maven.org/maven2/net/bytebuddy/byte-buddy/${byte-buddy.version}/byte-buddy-${byte-buddy.version}.jar"
-             skipexisting="true" />
-        <get dest="${test.lib.dir}/byte-buddy-agent-${byte-buddy.version}.jar"
-             src="https://repo1.maven.org/maven2/net/bytebuddy/byte-buddy-agent/${byte-buddy.version}/byte-buddy-agent-${byte-buddy.version}.jar"
-             skipexisting="true" />
-        <get dest="${test.lib.dir}/objenesis-${objenesis.version}.jar"
-             src="https://repo1.maven.org/maven2/org/objenesis/objenesis/${objenesis.version}/objenesis-${objenesis.version}.jar"
-             skipexisting="true" />
+        <download dest="${test.lib.dir}/mockito-core-${mockito.version}.jar"
+                  src="https://repo1.maven.org/maven2/org/mockito/mockito-core/${mockito.version}/mockito-core-${mockito.version}.jar" />
+        <download dest="${test.lib.dir}/byte-buddy-${byte-buddy.version}.jar"
+                  src="https://repo1.maven.org/maven2/net/bytebuddy/byte-buddy/${byte-buddy.version}/byte-buddy-${byte-buddy.version}.jar" />
+        <download dest="${test.lib.dir}/byte-buddy-agent-${byte-buddy.version}.jar"
+                  src="https://repo1.maven.org/maven2/net/bytebuddy/byte-buddy-agent/${byte-buddy.version}/byte-buddy-agent-${byte-buddy.version}.jar" />
+        <download dest="${test.lib.dir}/objenesis-${objenesis.version}.jar"
+                  src="https://repo1.maven.org/maven2/org/objenesis/objenesis/${objenesis.version}/objenesis-${objenesis.version}.jar" />
 
         <!-- JaCoCo — agent + ant task. Ships as a zip with lib/ inside. -->
-        <get dest="${test.lib.dir}/jacoco-${jacoco.version}.zip"
-             src="https://repo1.maven.org/maven2/org/jacoco/jacoco/${jacoco.version}/jacoco-${jacoco.version}.zip"
-             skipexisting="true" />
+        <download dest="${test.lib.dir}/jacoco-${jacoco.version}.zip"
+                  src="https://repo1.maven.org/maven2/org/jacoco/jacoco/${jacoco.version}/jacoco-${jacoco.version}.zip" />
         <condition property="jacoco.extracted">
             <available file="${jacoco.home}/lib/jacocoant.jar" />
         </condition>
         <antcall target="-extract-jacoco" />
 
         <!-- google-java-format — all-in-one jar for format checking. -->
-        <get dest="${gjf.jar}"
-             src="https://github.com/google/google-java-format/releases/download/v${gjf.version}/google-java-format-${gjf.version}-all-deps.jar"
-             skipexisting="true" />
+        <download dest="${gjf.jar}"
+                  src="https://github.com/google/google-java-format/releases/download/v${gjf.version}/google-java-format-${gjf.version}-all-deps.jar" />
 
         <!-- ErrorProne — the javac plugin + its dep on the `com.google.errorprone:javac`
              tools jar that patches javac with the compiler plugin API on JDK 17+. -->
-        <get dest="${errorprone.jar}"
-             src="https://repo1.maven.org/maven2/com/google/errorprone/error_prone_core/${errorprone.version}/error_prone_core-${errorprone.version}-with-dependencies.jar"
-             skipexisting="true" />
-        <get dest="${javac.jar}"
-             src="https://repo1.maven.org/maven2/com/google/errorprone/javac/9+181-r4173-1/javac-9+181-r4173-1.jar"
-             skipexisting="true" />
+        <download dest="${errorprone.jar}"
+                  src="https://repo1.maven.org/maven2/com/google/errorprone/error_prone_core/${errorprone.version}/error_prone_core-${errorprone.version}-with-dependencies.jar" />
+        <download dest="${javac.jar}"
+                  src="https://repo1.maven.org/maven2/com/google/errorprone/javac/9+181-r4173-1/javac-9+181-r4173-1.jar" />
     </target>
 
     <target name="-extract-jacoco" unless="jacoco.extracted">

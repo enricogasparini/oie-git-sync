@@ -47,6 +47,9 @@ final class SettingsStore {
     defaults.setProperty(
         GitSyncProperties.PUSH_RETRY_DELAY_MS,
         Long.toString(GitSyncProperties.DEFAULT_PUSH_RETRY_DELAY_MS));
+    defaults.setProperty(
+        GitSyncProperties.REMOTE_TIMEOUT_SECONDS,
+        Integer.toString(GitSyncProperties.DEFAULT_REMOTE_TIMEOUT_SECONDS));
     defaults.setProperty(GitSyncProperties.CREDENTIAL_TYPE, CredentialType.NONE.name());
     defaults.setProperty(GitSyncProperties.CREDENTIAL_USERNAME, "");
     defaults.setProperty(GitSyncProperties.CREDENTIAL_PASSWORD, "");
@@ -82,6 +85,7 @@ final class SettingsStore {
       keepImportState(held, updated);
     }
     try {
+      requireRole(incoming);
       requireReadable(incoming, before);
       protectSecrets(updated);
       storeAll(updated);
@@ -199,6 +203,15 @@ final class SettingsStore {
       }
     }
     return false;
+  }
+
+  /** Refuses a role that does not exist, because it would count as BOTH and turn tracking on. */
+  private static void requireRole(Properties incoming) {
+    String role = incoming.getProperty(GitSyncProperties.NODE_ROLE, "");
+    if (!role.isBlank() && !NodeRole.parse(role).name().equalsIgnoreCase(role.trim())) {
+      throw new IllegalStateException(
+          "The node role must be CONTRIBUTOR, RECEIVER or BOTH, not '" + role + "'");
+    }
   }
 
   /** Refuses a new secret that looks encrypted, unless this server can read it. */

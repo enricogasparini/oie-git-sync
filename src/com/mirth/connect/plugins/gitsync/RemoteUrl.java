@@ -6,6 +6,7 @@ package com.mirth.connect.plugins.gitsync;
 
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -18,6 +19,14 @@ final class RemoteUrl {
   /** Matches scheme://user:password@host/path. */
   private static final Pattern WITH_SCHEME =
       Pattern.compile("([a-zA-Z][a-zA-Z0-9+.-]*://)([^/]*)@(.*)", Pattern.DOTALL);
+
+  /**
+   * Matches scheme://user:pass/word@host/path, which Git cannot use. A host and port followed by a
+   * path with an @ in it looks the same, so what follows the colon must not be a port.
+   */
+  private static final Pattern WITH_SLASH_IN_PASSWORD =
+      Pattern.compile(
+          "([a-zA-Z][a-zA-Z0-9+.-]*://)([^/?#:@\\[]+:(?!\\d{0,5}/).*)@(.*)", Pattern.DOTALL);
 
   /** Matches user:password@host:path. */
   private static final Pattern WITHOUT_SCHEME =
@@ -35,7 +44,7 @@ final class RemoteUrl {
 
   static RemoteUrl parse(String url) {
     String text = url == null ? "" : url.trim();
-    for (Pattern pattern : new Pattern[] {WITH_SCHEME, WITHOUT_SCHEME}) {
+    for (Pattern pattern : List.of(WITH_SCHEME, WITH_SLASH_IN_PASSWORD, WITHOUT_SCHEME)) {
       Matcher matcher = pattern.matcher(text);
       if (matcher.matches()) {
         return new RemoteUrl(matcher.group(1), matcher.group(2), matcher.group(3));

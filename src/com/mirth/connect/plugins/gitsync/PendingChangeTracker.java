@@ -85,8 +85,6 @@ public class PendingChangeTracker {
       throws IOException {
     lock.lock();
     try {
-      removeFromAllUsers(change.getType(), change.getId(), username);
-
       if (writer != null) {
         writeArtefact(userDir(username), change, writer);
       }
@@ -94,6 +92,9 @@ public class PendingChangeTracker {
       PendingChangeList list = loadManifest(username);
       upsert(list, change);
       saveManifest(username, list);
+
+      // Last, so that a write that fails leaves the other user's copy.
+      removeFromAllUsers(change.getType(), change.getId(), username);
 
       logger.debug(
           "Recorded pending {} {} for user {}", change.getType(), change.getAction(), username);

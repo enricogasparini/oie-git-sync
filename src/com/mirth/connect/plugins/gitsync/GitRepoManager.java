@@ -13,7 +13,10 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.ReentrantLock;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -23,15 +26,17 @@ import org.eclipse.jgit.api.Git;
 import org.eclipse.jgit.api.ResetCommand;
 import org.eclipse.jgit.api.RmCommand;
 import org.eclipse.jgit.api.Status;
+import org.eclipse.jgit.api.StatusCommand;
 import org.eclipse.jgit.api.errors.GitAPIException;
-import org.eclipse.jgit.api.errors.RefNotFoundException;
 import org.eclipse.jgit.api.errors.TransportException;
 import org.eclipse.jgit.diff.DiffEntry;
 import org.eclipse.jgit.dircache.DirCache;
+import org.eclipse.jgit.errors.IncorrectObjectTypeException;
 import org.eclipse.jgit.errors.MissingObjectException;
 import org.eclipse.jgit.lib.FileMode;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.ObjectReader;
+import org.eclipse.jgit.lib.PersonIdent;
 import org.eclipse.jgit.lib.Ref;
 import org.eclipse.jgit.lib.RefUpdate;
 import org.eclipse.jgit.lib.Repository;
@@ -75,6 +80,7 @@ public class GitRepoManager {
 
   private final ReentrantLock gitLock = new ReentrantLock(true);
   private final Path repoPath;
+  private final CloneFolder folder;
 
   private Git git;
   private String remoteName = "origin";
@@ -90,9 +96,13 @@ public class GitRepoManager {
   private String remoteRefusal;
 
   private boolean remoteExpected;
+  private int remoteTimeoutSeconds = GitSyncProperties.DEFAULT_REMOTE_TIMEOUT_SECONDS;
+  private volatile boolean closed;
+  private volatile boolean cloning;
 
   public GitRepoManager(Path repoPath) {
     this.repoPath = repoPath;
+    this.folder = new CloneFolder(repoPath);
   }
 
   /**
@@ -103,11 +113,13 @@ public class GitRepoManager {
   public void init(String remoteUrl) throws GitAPIException, IOException {
     gitLock.lock();
     try {
+      requireOpen();
       File repoDir = repoPath.toFile();
       remoteExpected = remoteUrl != null && !remoteUrl.isBlank();
 
-      if (isGitRepo(repoDir)) {
+      if (folder.hasRepository()) {
         logger.info("Opening existing Git repository at {}", repoPath);
+        folder.recover();
         git = Git.open(repoDir);
         useNoSymlinks();
 
@@ -126,22 +138,10 @@ public class GitRepoManager {
           }
         }
       } else if (remoteUrl != null && !remoteUrl.isBlank()) {
-        requireRemoteAllowed();
-        logger.info("Cloning from {} to {}", sanitiseUrl(remoteUrl), repoPath);
-        Files.createDirectories(repoPath);
-        git =
-            Git.cloneRepository()
-                .setURI(remoteUrl)
-                .setRemote(remoteName)
-                .setDirectory(repoDir)
-                .setBranch(branch)
-                .setCredentialsProvider(credentialsProvider)
-                .setNoCheckout(true)
-                .call();
-        useNoSymlinks();
-        if (git.getRepository().exactRef("refs/remotes/" + remoteName + "/" + branch) != null) {
-          checkoutBaseBranch();
-        }
+        folder.requireUnused();
+        cloneToStaging(remoteUrl);
+        folder.install();
+        openClone();
       } else {
         logger.info("Initialising new Git repository at {}", repoPath);
         Files.createDirectories(repoPath);
@@ -322,6 +322,10 @@ public class GitRepoManager {
       String commitAuthorName,
       String commitAuthorEmail)
       throws GitAPIException, IOException {
+    if (Branches.none(git.getRepository(), remoteName)) {
+      startBaseBranch();
+    }
+
     // Step 2: checkout base branch and reset to origin/<base>
     checkoutBaseBranch();
 
@@ -332,6 +336,8 @@ public class GitRepoManager {
     if (fileOperations != null) {
       fileOperations.apply(repoPath);
     }
+
+    requireOnBranch(targetBranch, start);
 
     // Step 5: stage changes
     if (pathsToRemove != null && !pathsToRemove.isEmpty()) {
@@ -389,7 +395,7 @@ public class GitRepoManager {
             "Pushing commits on {} that the remote does not have ({})",
             LogSanitiser.clean(targetBranch),
             shortHash(start.getName()));
-        pushBranch(targetBranch);
+        pushBranch(targetBranch, start);
         return start.getName();
       }
       return null;
@@ -406,7 +412,9 @@ public class GitRepoManager {
         git.commit()
             .setMessage(message)
             .setAuthor(effectiveAuthorName, effectiveAuthorEmail)
+            .setCommitter(authorName, authorEmail)
             .call();
+    requireOnBranch(targetBranch, commit);
     String hash = commit.getName();
     logger.info(
         "Committed to {} as {} <{}>: {} ({})",
@@ -419,13 +427,33 @@ public class GitRepoManager {
     // Step 7: push
     if (pushEnabled && hasRemote()) {
       try {
-        pushBranch(targetBranch);
+        pushBranch(targetBranch, commit);
       } catch (GitAPIException | RuntimeException e) {
         undoCommit(targetBranch, commit, start, e);
         throw e;
       }
     }
     return hash;
+  }
+
+  /**
+   * Gives a repository without commits an empty first one on the base branch, so that the target
+   * branch has something to build on and to merge into. The remote gets it first, so that a failed
+   * push leaves nothing behind.
+   */
+  private void startBaseBranch() throws GitAPIException, IOException {
+    if (hasRemote() && !pushEnabled) {
+      throw new IOException(
+          "The remote has no commits. Turn push on, or add a first commit to branch '"
+              + branch
+              + "' there");
+    }
+    Repository repo = git.getRepository();
+    ObjectId first = Branches.writeEmptyCommit(repo, new PersonIdent(authorName, authorEmail));
+    if (hasRemote()) {
+      pushBranch(branch, first);
+    }
+    Branches.create(repo, branch, first);
   }
 
   /**
@@ -513,6 +541,7 @@ public class GitRepoManager {
     git.fetch()
         .setRemote(remoteName)
         .setCredentialsProvider(credentialsProvider)
+        .setTimeout(remoteTimeoutSeconds)
         .setRemoveDeletedRefs(true)
         .call();
   }
@@ -583,14 +612,8 @@ public class GitRepoManager {
     return baseRef.getObjectId();
   }
 
-  /** Returns true if {@code commit} is {@code tip} or one of its ancestors. */
   private boolean contains(ObjectId tip, ObjectId commit) throws IOException {
-    if (tip.equals(commit)) {
-      return true;
-    }
-    try (RevWalk walk = new RevWalk(git.getRepository())) {
-      return walk.isMergedInto(walk.parseCommit(commit), walk.parseCommit(tip));
-    }
+    return Branches.contains(git.getRepository(), tip, commit);
   }
 
   private void checkoutBaseBranch() throws GitAPIException, IOException {
@@ -601,29 +624,21 @@ public class GitRepoManager {
     if (git.getRepository().resolve("HEAD") != null) {
       git.reset().setMode(ResetCommand.ResetType.HARD).call();
     }
-    String currentBranch = git.getRepository().getBranch();
-    if (!branch.equals(currentBranch)) {
-      try {
-        git.checkout().setName(branch).call();
-      } catch (RefNotFoundException e) {
+    deleteLeftovers();
+    if (!("refs/heads/" + branch).equals(git.getRepository().getFullBranch())) {
+      if (git.getRepository().exactRef("refs/heads/" + branch) == null) {
         // Local base branch doesn't exist yet - create it tracking the remote
-        if (hasRemote()) {
-          Ref remoteRef = git.getRepository().findRef("refs/remotes/" + remoteName + "/" + branch);
-          if (remoteRef != null) {
-            git.checkout()
-                .setCreateBranch(true)
-                .setName(branch)
-                .setUpstreamMode(CreateBranchCommand.SetupUpstreamMode.TRACK)
-                .setStartPoint(remoteName + "/" + branch)
-                .call();
-          } else {
-            throw new IOException(
-                "Base branch '" + branch + "' does not exist locally or on remote", e);
-          }
-        } else {
-          throw e;
+        String remoteRef = "refs/remotes/" + remoteName + "/" + branch;
+        if (git.getRepository().exactRef(remoteRef) == null) {
+          throw new IOException("Base branch '" + branch + "' does not exist locally or on remote");
         }
+        git.branchCreate()
+            .setName(branch)
+            .setUpstreamMode(CreateBranchCommand.SetupUpstreamMode.TRACK)
+            .setStartPoint(remoteRef)
+            .call();
       }
+      checkoutLocal(branch);
     }
     // Reset hard to remote tip if we have a remote
     if (hasRemote()) {
@@ -634,12 +649,48 @@ public class GitRepoManager {
     }
   }
 
+  /** Checks out a local branch by its full name, because a tag can have the same short name. */
+  private void checkoutLocal(String branchName) throws GitAPIException {
+    git.checkout().setName("refs/heads/" + branchName).call();
+  }
+
+  /** Throws unless the branch is checked out at the given commit. */
+  private void requireOnBranch(String branchName, ObjectId tip) throws IOException {
+    Repository repo = git.getRepository();
+    String name = "refs/heads/" + branchName;
+    Ref ref = repo.exactRef(name);
+    if (!name.equals(repo.getFullBranch()) || ref == null || !tip.equals(ref.getObjectId())) {
+      throw new IOException(
+          "Something else changed the local clone during the commit, so nothing was pushed. Your"
+              + " changes stay pending. Check that no other program or server uses "
+              + repoPath
+              + ", then commit again");
+    }
+  }
+
+  /**
+   * Deletes files in the synced folders that Git does not track. A commit that stopped part-way
+   * leaves them, and an import would read them. Expects the index to match the checked-out commit.
+   */
+  private void deleteLeftovers() throws GitAPIException, IOException {
+    StatusCommand command = git.status();
+    ArtifactSerializer.SYNCED_FOLDERS.forEach(command::addPath);
+    Status status = command.call();
+    Set<String> leftovers = new HashSet<>(status.getUntracked());
+    leftovers.addAll(status.getIgnoredNotInIndex());
+    for (String leftover : leftovers) {
+      FileUtils.deleteRecursively(repoPath.resolve(leftover));
+      logger.info("Deleted {}, which an earlier operation left", LogSanitiser.clean(leftover));
+    }
+  }
+
   /**
    * Checks out the target branch at the commit to build on, and returns that commit. Expects the
    * base branch to be checked out and up to date.
    */
   private ObjectId checkoutOrCreateBranch(String branchName) throws GitAPIException, IOException {
     Repository repo = git.getRepository();
+    Branches.requireNameFree(repo, remoteName, branchName);
     Ref localRef = repo.exactRef("refs/heads/" + branchName);
     ObjectId local = localRef == null ? null : localRef.getObjectId();
 
@@ -681,7 +732,8 @@ public class GitRepoManager {
         config.save();
       }
     }
-    git.checkout().setName(branchName).call();
+    checkoutLocal(branchName);
+    requireOnBranch(branchName, start);
     logger.debug("Checked out branch {}", branchName);
     return start;
   }
@@ -732,7 +784,7 @@ public class GitRepoManager {
             + " stay pending");
   }
 
-  private void pushBranch(String branchName) throws GitAPIException {
+  private void pushBranch(String branchName, ObjectId tip) throws GitAPIException {
     GitAPIException lastException = null;
     int attempts = Math.max(1, pushRetryCount);
     for (int attempt = 1; attempt <= attempts; attempt++) {
@@ -740,8 +792,9 @@ public class GitRepoManager {
         requireAccepted(
             git.push()
                 .setRemote(remoteName)
-                .add("refs/heads/" + branchName)
+                .add(tip.getName() + ":refs/heads/" + branchName)
                 .setCredentialsProvider(credentialsProvider)
+                .setTimeout(remoteTimeoutSeconds)
                 .call());
         logger.debug("Push of {} succeeded on attempt {}", branchName, attempt);
         return;
@@ -749,6 +802,9 @@ public class GitRepoManager {
         lastException = e;
         logger.warn(
             "Push attempt {}/{} for {} failed: {}", attempt, attempts, branchName, e.getMessage());
+        if (closed) {
+          throw e;
+        }
         if (attempt < attempts) {
           try {
             Thread.sleep(computeRetryDelayMs(attempt));
@@ -764,8 +820,8 @@ public class GitRepoManager {
   }
 
   /**
-   * Throws unless the remote confirmed every ref in the push. JGit reports a rejected ref only in
-   * the result, not as an exception.
+   * Throws unless the remote confirmed the push. JGit reports a rejected ref only in the result,
+   * not as an exception.
    */
   private static void requireAccepted(Iterable<PushResult> results) throws TransportException {
     boolean confirmed = false;
@@ -813,6 +869,7 @@ public class GitRepoManager {
           git.lsRemote()
               .setRemote(remoteName)
               .setCredentialsProvider(credentialsProvider)
+              .setTimeout(remoteTimeoutSeconds)
               .setHeads(true)
               .call();
       return "Connected successfully. Found " + refs.size() + " remote branch(es).";
@@ -906,13 +963,7 @@ public class GitRepoManager {
       checkoutBaseBranch();
 
       if (targetCommitHash != null && !targetCommitHash.isBlank()) {
-        // resolve() parses any full-length hex string without checking existence, so verify the
-        // object is actually present — a typo'd pin must fail loudly, not promote HEAD.
-        ObjectId target = git.getRepository().resolve(targetCommitHash);
-        if (target == null || !git.getRepository().getObjectDatabase().has(target)) {
-          throw new IOException(
-              "Commit '" + targetCommitHash + "' could not be resolved in the local repository");
-        }
+        ObjectId target = requireOnBase(targetCommitHash.trim());
         if (git.getRepository().exactRef("refs/remotes/" + remoteName + "/" + branch) != null) {
           git.reset().setMode(ResetCommand.ResetType.HARD).setRef(target.getName()).call();
         } else {
@@ -943,6 +994,22 @@ public class GitRepoManager {
     } finally {
       gitLock.unlock();
     }
+  }
+
+  /** Returns the commit if this is its full hash and the base branch contains it. */
+  private ObjectId requireOnBase(String hash) throws IOException {
+    if (!ObjectId.isId(hash)) {
+      throw new IOException("'" + hash + "' is not a full 40-character commit hash");
+    }
+    ObjectId commit = ObjectId.fromString(hash);
+    try {
+      if (contains(remoteTip(branch), commit)) {
+        return commit;
+      }
+    } catch (MissingObjectException | IncorrectObjectTypeException e) {
+      logger.debug("Commit {} is not in the clone", hash, e);
+    }
+    throw new IOException("Commit " + hash + " is not on the base branch '" + branch + "'");
   }
 
   /**
@@ -1030,6 +1097,51 @@ public class GitRepoManager {
     }
   }
 
+  /**
+   * Returns the other branches that still hold a folder and are not merged into the base branch, so
+   * that merging one would bring the folder back. Reads the clone only.
+   */
+  public List<String> getOtherBranchesWith(String path, String targetBranch) throws IOException {
+    gitLock.lock();
+    try {
+      Repository repo = git.getRepository();
+      Map<String, ObjectId> tips = new TreeMap<>();
+      if (hasRemote()) {
+        String prefix = "refs/remotes/" + remoteName + "/";
+        for (Ref ref : repo.getRefDatabase().getRefsByPrefix(prefix)) {
+          tips.put(ref.getName().substring(prefix.length()), ref.getObjectId());
+        }
+        for (UnpushedBranch local : getUnpushedBranches()) {
+          Ref ref = repo.exactRef("refs/heads/" + local.getName());
+          tips.put(local.getName(), ref.getObjectId());
+        }
+      } else {
+        for (Ref ref : repo.getRefDatabase().getRefsByPrefix("refs/heads/")) {
+          tips.put(ref.getName().substring("refs/heads/".length()), ref.getObjectId());
+        }
+      }
+      tips.remove(branch);
+      tips.remove(targetBranch);
+      tips.remove("HEAD");
+      return Branches.unmergedWith(repo, tips, remoteTip(branch), path);
+    } finally {
+      gitLock.unlock();
+    }
+  }
+
+  /** Returns true if the base branch keeps a folder even after a merge of the target branch. */
+  public boolean staysOnBase(String path, String targetBranch) throws IOException {
+    gitLock.lock();
+    try {
+      Repository repo = git.getRepository();
+      Ref local = repo.exactRef("refs/heads/" + targetBranch);
+      ObjectId target = local == null ? remoteTip(targetBranch) : local.getObjectId();
+      return Branches.staysAfterMerge(repo, target, remoteTip(branch), path);
+    } finally {
+      gitLock.unlock();
+    }
+  }
+
   public Path getRepoPath() {
     return repoPath;
   }
@@ -1050,41 +1162,134 @@ public class GitRepoManager {
   public void close() {
     gitLock.lock();
     try {
-      if (git != null) {
-        git.close();
-        git = null;
-      }
+      closeRepository();
     } finally {
       gitLock.unlock();
     }
   }
 
   /**
-   * Nukes the local clone and re-clones from the remote. Used to recover from stale refs, corrupt
-   * working tree, or other local-only issues.
+   * Closes the repository for good when the server stops, but waits only so long for the operation
+   * that is running.
+   *
+   * @return false if that operation still runs
+   */
+  public boolean shutDown(long waitSeconds) {
+    closed = true;
+    try {
+      if (!gitLock.tryLock(waitSeconds, TimeUnit.SECONDS)) {
+        return false;
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return false;
+    }
+    try {
+      closeRepository();
+      return true;
+    } finally {
+      gitLock.unlock();
+    }
+  }
+
+  private void closeRepository() {
+    if (git != null) {
+      git.close();
+      git = null;
+    }
+  }
+
+  private void requireOpen() throws IOException {
+    if (closed) {
+      throw new IOException("The plugin has stopped");
+    }
+  }
+
+  /**
+   * Replaces the local clone with a new one. Clones first, so that a failure leaves the present
+   * clone and every pending change as they were. Then deletes the commits and files that only the
+   * old clone had, including pending changes.
    */
   public void resetLocalRepo(String remoteUrl) throws GitAPIException, IOException {
     gitLock.lock();
     try {
+      if (remoteUrl == null || remoteUrl.isBlank()) {
+        throw new IOException(
+            "There is no remote URL, so the local repository is the only copy. Nothing was reset");
+      }
+      requireOpen();
+      folder.requireCloneOf(remoteName, remoteUrl);
+      List<UnpushedBranch> lost = git == null ? List.of() : getUnpushedBranches();
+      cloneToStaging(remoteUrl);
+
       if (git != null) {
         git.close();
         git = null;
       }
-      // Delete the local repo directory entirely
-      if (Files.exists(repoPath)) {
-        logger.info("Resetting local repo - deleting {}", repoPath);
-        FileUtils.deleteRecursively(repoPath);
+      try {
+        folder.install();
+      } catch (IOException e) {
+        init(remoteUrl);
+        throw e;
       }
-      // Re-initialise (will clone fresh if remoteUrl is set)
-      init(remoteUrl);
+      for (UnpushedBranch branchLost : lost) {
+        logger.warn(
+            "The reset deleted commits that never reached the remote: {}",
+            LogSanitiser.clean(branchLost.toString()));
+      }
+      remoteExpected = true;
+      folder.deleteFiles();
+      openClone();
       logger.info("Local repo reset complete");
     } finally {
       gitLock.unlock();
     }
   }
 
+  private void cloneToStaging(String remoteUrl) throws GitAPIException, IOException {
+    requireRemoteAllowed();
+    cloning = true;
+    logger.info("Cloning from {} to {}", sanitiseUrl(remoteUrl), repoPath);
+    try {
+      Git.cloneRepository()
+          .setURI(remoteUrl)
+          .setRemote(remoteName)
+          .setDirectory(folder.prepareStaging())
+          .setBranch(branch)
+          .setCredentialsProvider(credentialsProvider)
+          .setTimeout(remoteTimeoutSeconds)
+          .setNoCheckout(true)
+          .call()
+          .close();
+    } catch (GitAPIException | IOException | RuntimeException e) {
+      folder.discardStaging();
+      throw e;
+    } finally {
+      cloning = false;
+    }
+  }
+
+  /** Opens a new clone and checks out the base branch, if the remote has it. */
+  private void openClone() throws GitAPIException, IOException {
+    git = Git.open(repoPath.toFile());
+    useNoSymlinks();
+    if (git.getRepository().exactRef("refs/remotes/" + remoteName + "/" + branch) != null) {
+      checkoutBaseBranch();
+    }
+  }
+
   // Status getters take gitLock so a concurrent resetLocalRepo() cannot null or close the
   // underlying Git instance between the null-check and the use.
+
+  /** Returns true if the folder already holds a clone, so that opening it needs no network. */
+  public boolean hasClone() {
+    return folder.hasRepository();
+  }
+
+  /** Returns true while a clone runs. Does not wait for it, as the other getters do. */
+  public boolean isCloning() {
+    return cloning;
+  }
 
   public boolean isInitialised() {
     gitLock.lock();
@@ -1192,6 +1397,16 @@ public class GitRepoManager {
     }
   }
 
+  /** Sets how long a remote operation may wait for a silent Git host. */
+  public void setRemoteTimeoutSeconds(int remoteTimeoutSeconds) {
+    gitLock.lock();
+    try {
+      this.remoteTimeoutSeconds = remoteTimeoutSeconds;
+    } finally {
+      gitLock.unlock();
+    }
+  }
+
   /** Stops every operation that would contact the remote, until the next credentials arrive. */
   public void refuseRemote(String reason) {
     gitLock.lock();
@@ -1242,11 +1457,6 @@ public class GitRepoManager {
     return parsed.hasUserInfo() ? parsed.withoutUserInfo() : url;
   }
 
-  private boolean isGitRepo(File dir) {
-    File gitDir = new File(dir, ".git");
-    return gitDir.exists() && gitDir.isDirectory();
-  }
-
   private boolean hasRemote() {
     if (git == null) {
       return false;
@@ -1265,7 +1475,7 @@ public class GitRepoManager {
         // commits look as if the new remote had held them. Delete them before saving the URL, so
         // that a stop in between repeats this at the next start.
         if (!sanitiseUrl(remoteUrl).equals(sanitiseUrl(existingUrl))) {
-          deleteTrackingBranches();
+          Branches.deleteTracking(git.getRepository(), remoteName);
         }
         config.setString("remote", remoteName, "url", remoteUrl);
         config.save();
@@ -1274,23 +1484,6 @@ public class GitRepoManager {
     } else {
       git.remoteAdd().setName(remoteName).setUri(new URIish(remoteUrl)).call();
       logger.info("Added remote '{}'", remoteName);
-    }
-  }
-
-  private void deleteTrackingBranches() throws IOException {
-    Repository repo = git.getRepository();
-    String prefix = "refs/remotes/" + remoteName + "/";
-    for (Ref stale : repo.getRefDatabase().getRefsByPrefix(prefix)) {
-      RefUpdate delete = repo.updateRef(stale.getName(), true);
-      delete.setForceUpdate(true);
-      RefUpdate.Result result = delete.delete();
-      if (repo.exactRef(stale.getName()) != null) {
-        throw new IOException(
-            "Could not change the remote URL, because deleting "
-                + stale.getName()
-                + " returned "
-                + result);
-      }
     }
   }
 }

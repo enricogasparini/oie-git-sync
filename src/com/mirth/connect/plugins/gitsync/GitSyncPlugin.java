@@ -17,7 +17,6 @@ import com.mirth.connect.model.Channel;
 import com.mirth.connect.model.ChannelGroup;
 import com.mirth.connect.model.ExtensionPermission;
 import com.mirth.connect.model.ServerEventContext;
-import com.mirth.connect.model.User;
 import com.mirth.connect.model.codetemplates.CodeTemplate;
 import com.mirth.connect.model.codetemplates.CodeTemplateLibrary;
 import com.mirth.connect.model.converters.ObjectXMLSerializer;
@@ -37,7 +36,6 @@ import com.mirth.connect.server.controllers.ChannelController;
 import com.mirth.connect.server.controllers.CodeTemplateController;
 import com.mirth.connect.server.controllers.ConfigurationController;
 import com.mirth.connect.server.controllers.ControllerFactory;
-import com.mirth.connect.server.controllers.UserController;
 import com.mirth.connect.util.ConfigurationProperty;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -48,6 +46,7 @@ import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
@@ -74,6 +73,11 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       "This server cannot read the stored Git credential, so the plugin did not contact the remote."
           + " Enter the credential again in Settings > Git Sync and save";
 
+  private static final int MAX_REMOTE_TIMEOUT_SECONDS = 3600;
+
+  /** How long a server that shuts down waits for a Git operation. */
+  private static final long STOP_WAIT_SECONDS = 5;
+
   private static GitSyncPlugin instance;
 
   // These fields are written by init()/update() and read by save/remove hooks and Jetty request
@@ -96,6 +100,10 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
   private volatile Set<String> ignoredChannelIds = Collections.emptySet();
 
   private volatile Properties currentProperties;
+  private volatile Thread cloning;
+
+  /** Guards against two threads that open the repository, or replace its manager, at once. */
+  private final Object opening = new Object();
 
   public GitSyncPlugin() {
     instance = this;
@@ -180,9 +188,56 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       return;
     }
 
+    GitRepoManager manager = repoManager;
+    if (remoteUrl() == null || manager.hasClone()) {
+      open(manager);
+      return;
+    }
+    // The engine deploys its channels only after this method returns, so a slow Git host must not
+    // hold it up.
+    cloning = new Thread(() -> open(manager), "Git Sync first clone");
+    cloning.setDaemon(true);
+    cloning.start();
+    logger.info("Git Sync plugin is cloning the repository in the background");
+  }
+
+  /** Waits for a first clone that {@link #start()} left running. */
+  void awaitClone() {
     try {
-      String remoteUrl = currentProperties.getProperty(GitSyncProperties.REMOTE_URL, "");
-      repoManager.init(remoteUrl.isBlank() ? null : remoteUrl);
+      if (cloning != null) {
+        cloning.join();
+      }
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
+  /**
+   * Opens the repository if that failed before, so that an operation can go on once the cause is
+   * gone. Waits for the Git host, so neither the start of the engine nor a save hook may call it.
+   */
+  void openRepository() {
+    awaitClone();
+    synchronized (opening) {
+      GitRepoManager manager = repoManager;
+      if (!enabled || manager == null) {
+        throw new IllegalStateException("Git Sync is not enabled");
+      }
+      if (!manager.isInitialised()) {
+        open(manager);
+      }
+      if (!manager.isInitialised()) {
+        throw new IllegalStateException(
+            "The Git repository is not initialised: "
+                + status.getLastError()
+                + ". Check the server log, the remote URL and the credential, then try again");
+      }
+    }
+  }
+
+  private void open(GitRepoManager manager) {
+    try {
+      manager.init(remoteUrl());
       status.setRepoInitialised(true);
       loadIgnoreFile();
       logger.info("Git Sync plugin started");
@@ -193,10 +248,16 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     }
   }
 
+  /** Returns the remote URL, or null if there is none. */
+  private String remoteUrl() {
+    String url = currentProperties.getProperty(GitSyncProperties.REMOTE_URL, "");
+    return url.isBlank() ? null : url;
+  }
+
   @Override
   public void stop() {
-    if (repoManager != null) {
-      repoManager.close();
+    if (repoManager != null && !repoManager.shutDown(STOP_WAIT_SECONDS)) {
+      logger.warn("A Git operation is still running, so the plugin stopped without waiting for it");
     }
     logger.info("Git Sync plugin stopped");
   }
@@ -219,18 +280,20 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     synchronized (importState) {
       currentProperties = SettingsStore.save(currentProperties, properties);
     }
-    if (repoManager != null) {
-      repoManager.close();
+    awaitClone();
+    synchronized (opening) {
+      if (repoManager != null) {
+        repoManager.close();
+      }
+      applyProperties(currentProperties);
+      if (enabled) {
+        open(repoManager);
+      }
     }
-    applyProperties(currentProperties);
-
-    if (enabled) {
-      start();
-      if (!couldPush && GitSyncProperties.pushes(currentProperties)) {
-        String warning = getStatus().unpushedWarning();
-        if (!warning.isEmpty()) {
-          logger.warn(LogSanitiser.clean(warning));
-        }
+    if (enabled && !couldPush && GitSyncProperties.pushes(currentProperties)) {
+      String warning = getStatus().unpushedWarning();
+      if (!warning.isEmpty()) {
+        logger.warn(LogSanitiser.clean(warning));
       }
     }
 
@@ -313,7 +376,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       return;
     }
 
-    String username = resolveUsername(context);
+    String username = EngineUsers.username(context);
     try {
       // Serialise into the user's pending directory (not the main working tree) and record in
       // the user's manifest (also removes from other users' manifests). The file write runs
@@ -346,7 +409,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       return;
     }
 
-    String username = resolveUsername(context);
+    String username = EngineUsers.username(context);
     try {
       // Always record the DELETE. Checking the base-branch working tree here would miss channels
       // committed to a not-yet-merged feature branch (or merged while the local tree is stale),
@@ -388,7 +451,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       return;
     }
 
-    recordLibrary(library, null, resolveUsername(context));
+    recordLibrary(library, null, EngineUsers.username(context));
   }
 
   /**
@@ -435,7 +498,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       return;
     }
 
-    String username = resolveUsername(context);
+    String username = EngineUsers.username(context);
     try {
       // Always record the DELETE — see the channel remove hook for the rationale.
       pendingTracker.recordDelete(
@@ -466,7 +529,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
 
     // Git holds a template as part of its library. The engine saves templates after their library,
     // and does not call the library hook at all if only the code changed.
-    String username = resolveUsername(context);
+    String username = EngineUsers.username(context);
     try {
       CodeTemplateController controller =
           ControllerFactory.getFactory().createCodeTemplateController();
@@ -507,7 +570,13 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     status.setEnabled(enabled);
     status.setEnvironmentName(environmentName);
     status.setNodeRole(nodeRole.name());
-    if (repoManager != null && repoManager.isInitialised()) {
+    Thread firstClone = cloning;
+    status.setCloning(
+        repoManager != null && repoManager.isCloning()
+            || firstClone != null && firstClone.isAlive());
+    if (status.isCloning()) {
+      logger.debug("A clone is running, so the status leaves out the branches");
+    } else if (repoManager != null && repoManager.isInitialised()) {
       status.setRepoInitialised(true);
       try {
         status.setBranch(repoManager.getCurrentBranch());
@@ -543,12 +612,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
   }
 
   public GitSyncStatus triggerFullSync() throws Exception {
-    if (!enabled) {
-      throw new IllegalStateException("Git Sync is not enabled");
-    }
-    if (repoManager == null || !repoManager.isInitialised()) {
-      throw new IllegalStateException("Git repository is not initialised");
-    }
+    openRepository();
 
     List<SyncRecord> syncRecords = new ArrayList<>();
     int[] totalCount = {0};
@@ -571,7 +635,10 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
                 "channels",
                 "all channels",
                 () -> {
-                  for (Channel channel : channelController.getChannels(null)) {
+                  List<Channel> channels = channelController.getChannels(null);
+                  EngineRecords.requireAllLoaded(
+                      EngineRecords.CHANNELS, channels, Channel::getId, this::isIgnored);
+                  for (Channel channel : channels) {
                     if (isIgnored(channel.getId())) continue;
                     export(
                         syncRecords,
@@ -594,7 +661,10 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
                   "all channel groups",
                   () -> {
                     List<ChannelGroup> groups = channelController.getChannelGroups(null);
-                    for (ChannelGroup group : groups != null ? groups : List.<ChannelGroup>of()) {
+                    groups = groups != null ? groups : List.of();
+                    EngineRecords.requireAllLoaded(
+                        EngineRecords.CHANNEL_GROUPS, groups, ChannelGroup::getId, id -> false);
+                    for (ChannelGroup group : groups) {
                       export(
                           syncRecords,
                           ArtifactType.CHANNEL_GROUP,
@@ -619,8 +689,11 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
                 "code-templates",
                 "all code template libraries",
                 () -> {
-                  for (CodeTemplateLibrary summary :
-                      codeTemplateController.getLibraries(null, false)) {
+                  List<CodeTemplateLibrary> libraries =
+                      codeTemplateController.getLibraries(null, false);
+                  EngineRecords.requireAllLoaded(
+                      EngineRecords.LIBRARIES, libraries, CodeTemplateLibrary::getId, id -> false);
+                  for (CodeTemplateLibrary summary : libraries) {
                     export(
                         syncRecords,
                         ArtifactType.CODE_TEMPLATE_LIBRARY,
@@ -681,10 +754,6 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
           totalCount[0] += syncRecords.size();
         };
 
-    // Stage everything under the synced directories
-    List<String> pathsToAdd =
-        List.of("channels", "code-templates", "global-scripts", "channel-groups", "config-map");
-
     String message = String.format("[%s] Full sync: %d artefacts", environmentName, totalCount[0]);
     // Note: totalCount is computed inside the callback so the message above is stale (0).
     // Override after the callback runs by using the syncRecords list size.
@@ -692,7 +761,9 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     // and recompute the message after - simpler to use a generic message.
     message = String.format("[%s] Full sync (%s)", environmentName, LocalDate.now());
 
-    String hash = repoManager.commitToBranch(fullSyncBranch, fileOps, pathsToAdd, null, message);
+    String hash =
+        repoManager.commitToBranch(
+            fullSyncBranch, fileOps, ArtifactSerializer.SYNCED_FOLDERS, null, message);
 
     if (hash != null) {
       // Stamp the commit hash onto all success records and add to log
@@ -756,15 +827,13 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
   }
 
   public String testConnection() throws Exception {
-    if (repoManager == null || !repoManager.isInitialised()) {
-      throw new IllegalStateException("Git repository is not initialised");
-    }
+    openRepository();
     return repoManager.testConnection();
   }
 
   /**
-   * Nukes the local clone and re-clones from the remote. Also clears all per-user pending change
-   * directories.
+   * Clones again, then replaces the local clone. Also clears all per-user pending change
+   * directories. If the clone fails, everything stays as it was.
    */
   public void resetLocalRepo() throws Exception {
     if (!enabled) {
@@ -773,11 +842,11 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     if (repoManager == null) {
       throw new IllegalStateException("Repository manager not initialised");
     }
-    String remoteUrl = currentProperties.getProperty(GitSyncProperties.REMOTE_URL, "");
-    repoManager.resetLocalRepo(remoteUrl.isBlank() ? null : remoteUrl);
+    repoManager.resetLocalRepo(remoteUrl());
     // Pending tracker reads from the same repoPath - re-create it
     pendingTracker = new PendingChangeTracker(repoPath());
     status.setRepoInitialised(true);
+    loadIgnoreFile();
     logger.info("Local repo reset complete - re-cloned from remote");
   }
 
@@ -833,12 +902,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
   }
 
   private String commit(String username, String customMessage, String trailer) throws Exception {
-    if (!enabled) {
-      throw new IllegalStateException("Git Sync is not enabled");
-    }
-    if (repoManager == null || !repoManager.isInitialised()) {
-      throw new IllegalStateException("Git repository is not initialised");
-    }
+    openRepository();
 
     PendingChangeList pending = pendingTracker.getPending(username);
     if (pending.isEmpty()) {
@@ -864,11 +928,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       // Defence in depth: IDs come from the on-disk manifest; never build repo paths from an ID
       // that could contain path separators or dot segments.
       ArtifactSerializer.requireSafeId(change.getId());
-      String path =
-          switch (change.getType()) {
-            case CHANNEL -> "channels/" + change.getId();
-            case CODE_TEMPLATE_LIBRARY -> "code-templates/" + change.getId();
-          };
+      String path = pathOf(change);
       if (change.getAction() == PendingChange.Action.DELETE) {
         pathsToRemove.add(path);
       } else {
@@ -887,6 +947,8 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
                 : buildBatchCommitMessage(username, channelCount, libraryCount))
             + trailer;
 
+    // Deletions of something that the target branch does not have
+    List<PendingChange> absent = new ArrayList<>();
     // Changes that another user took over during this commit
     List<PendingChange> skipped = new ArrayList<>();
 
@@ -895,14 +957,11 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
         (Path workingTreeRoot) -> {
           for (PendingChange change : pending.getChanges()) {
             if (change.getAction() == PendingChange.Action.DELETE) {
-              Path targetPath =
-                  switch (change.getType()) {
-                    case CHANNEL -> workingTreeRoot.resolve("channels").resolve(change.getId());
-                    case CODE_TEMPLATE_LIBRARY ->
-                        workingTreeRoot.resolve("code-templates").resolve(change.getId());
-                  };
+              Path targetPath = workingTreeRoot.resolve(pathOf(change));
               if (Files.exists(targetPath)) {
                 FileUtils.deleteRecursively(targetPath);
+              } else {
+                absent.add(change);
               }
             } else {
               // Replaces the whole folder, so a template deleted from a library goes from Git too.
@@ -939,7 +998,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
         };
 
     // Resolve the OIE user to a Git author identity
-    String[] author = resolveAuthorIdentity(username);
+    String[] author = EngineUsers.authorIdentity(username, currentProperties);
 
     String hash =
         repoManager.commitToBranch(
@@ -972,9 +1031,56 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     // Clear exactly the snapshot of changes that was flushed (a null hash means the flush
     // produced no diff, which still consumes the snapshot). Changes recorded by save hooks while
     // the Git operations were in flight are preserved for the next commit rather than wiped.
-    pendingTracker.clearPending(username, pending.getChanges());
+    // A deletion stays pending while another branch could still bring the artefact back.
+    Map<PendingChange, List<String>> kept =
+        findUnfinishedDeletions(pending.getChanges(), absent, targetBranch);
+    pendingTracker.clearPending(
+        username, pending.getChanges().stream().filter(c -> !kept.containsKey(c)).toList());
+    if (!kept.isEmpty()) {
+      Map<String, List<String>> named = new LinkedHashMap<>();
+      kept.forEach((c, branches) -> named.put(describe(artifactType(c), c.getName()), branches));
+      String reason = Branches.explainKeptDeletions(named, hash, baseBranch(), targetBranch);
+      status.recordFailure(reason);
+      logger.warn(LogSanitiser.clean(reason));
+      throw new IllegalStateException(reason);
+    }
 
     return hash;
+  }
+
+  /** Returns the deletions that a merge could undo or leave out, each with its branches. */
+  private Map<PendingChange, List<String>> findUnfinishedDeletions(
+      List<PendingChange> changes, List<PendingChange> absent, String targetBranch)
+      throws IOException {
+    Map<PendingChange, List<String>> kept = new LinkedHashMap<>();
+    for (PendingChange change : changes) {
+      if (change.getAction() != PendingChange.Action.DELETE) {
+        continue;
+      }
+      List<String> branches = new ArrayList<>();
+      if (absent.contains(change)) {
+        branches.addAll(repoManager.getOtherBranchesWith(pathOf(change), targetBranch));
+      }
+      if (repoManager.staysOnBase(pathOf(change), targetBranch)) {
+        branches.add(baseBranch());
+      }
+      if (!branches.isEmpty()) {
+        kept.put(change, branches);
+      }
+    }
+    return kept;
+  }
+
+  private String baseBranch() {
+    return currentProperties.getProperty(
+        GitSyncProperties.BRANCH, GitSyncProperties.DEFAULT_BRANCH);
+  }
+
+  private static String pathOf(PendingChange change) {
+    return switch (change.getType()) {
+      case CHANNEL -> "channels/" + change.getId();
+      case CODE_TEMPLATE_LIBRARY -> "code-templates/" + change.getId();
+    };
   }
 
   private String resolveBranchPattern(String username) {
@@ -982,27 +1088,11 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
         currentProperties.getProperty(
             GitSyncProperties.COMMIT_BRANCH_PATTERN,
             GitSyncProperties.DEFAULT_COMMIT_BRANCH_PATTERN);
-    String date = LocalDate.now().toString();
-    String sanitisedUsername = username.toLowerCase().replaceAll("[^a-z0-9-]", "-");
-
-    String resolved =
-        pattern
-            .replace("{username}", sanitisedUsername)
-            .replace("{date}", date)
-            .replace("{environment}", environmentName)
-            .replace(
-                "{branch}",
-                currentProperties.getProperty(
-                    GitSyncProperties.BRANCH, GitSyncProperties.DEFAULT_BRANCH));
-
-    // Sanitise: no leading slash, no double slashes, no trailing slash
-    resolved = resolved.replaceAll("/+", "/").replaceAll("^/|/$", "");
-
+    String resolved = expandPattern(pattern, username);
     if (resolved.isBlank()) {
       logger.warn("Branch pattern '{}' resolved to empty, using fallback", pattern);
-      return "gitsync/" + sanitisedUsername;
+      return expandPattern("gitsync/{username}", username);
     }
-
     return resolved;
   }
 
@@ -1011,29 +1101,21 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
    * Defaults to "prod-drift/{date}" if the stored pattern resolves to empty.
    */
   private String resolveDriftBranchPattern(String username) {
-    String pattern = currentProperties.getProperty(GitSyncProperties.DRIFT_BRANCH_PATTERN, "");
-    if (pattern.isBlank()) {
-      return "prod-drift/" + LocalDate.now();
-    }
-    String date = LocalDate.now().toString();
-    String sanitisedUsername = username.toLowerCase().replaceAll("[^a-z0-9-]", "-");
-
     String resolved =
-        pattern
-            .replace("{username}", sanitisedUsername)
-            .replace("{date}", date)
-            .replace("{environment}", environmentName)
-            .replace(
-                "{branch}",
-                currentProperties.getProperty(
-                    GitSyncProperties.BRANCH, GitSyncProperties.DEFAULT_BRANCH));
+        expandPattern(
+            currentProperties.getProperty(GitSyncProperties.DRIFT_BRANCH_PATTERN, ""), username);
+    return resolved.isBlank() ? "prod-drift/" + LocalDate.now() : resolved;
+  }
 
-    resolved = resolved.replaceAll("/+", "/").replaceAll("^/|/$", "");
-
-    if (resolved.isBlank()) {
-      return "prod-drift/" + date;
-    }
-    return resolved;
+  private String expandPattern(String pattern, String username) {
+    return pattern
+        .replace("{username}", username.toLowerCase().replaceAll("[^a-z0-9-]", "-"))
+        .replace("{date}", LocalDate.now().toString())
+        .replace("{environment}", environmentName)
+        .replace("{branch}", baseBranch())
+        // No leading slash, no double slashes, no trailing slash
+        .replaceAll("/+", "/")
+        .replaceAll("^/|/$", "");
   }
 
   private String buildBatchCommitMessage(String username, int channelCount, int libraryCount) {
@@ -1083,9 +1165,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
    * heavy lifting to {@link PromotionService}, then handles state persistence and audit logging.
    */
   public PromotionResult promote(PromotionRequest request) throws Exception {
-    if (repoManager == null || !repoManager.isInitialised()) {
-      throw new IllegalStateException("Git repository is not initialised");
-    }
+    openRepository();
 
     PromotionResult result =
         new PromotionService(repoManager, serializer).promote(request, importState);
@@ -1140,7 +1220,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
 
   public List<SyncRecord> getSyncLog(int limit) {
     synchronized (syncLog) {
-      int size = Math.min(limit, syncLog.size());
+      int size = Math.max(0, Math.min(limit, syncLog.size()));
       return new ArrayList<>(syncLog.subList(0, size));
     }
   }
@@ -1192,6 +1272,16 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
             properties.getProperty(GitSyncProperties.PUSH_RETRY_DELAY_MS),
             GitSyncProperties.PUSH_RETRY_DELAY_MS,
             GitSyncProperties.DEFAULT_PUSH_RETRY_DELAY_MS));
+    long timeout =
+        parseLongOrDefault(
+            properties.getProperty(GitSyncProperties.REMOTE_TIMEOUT_SECONDS),
+            GitSyncProperties.REMOTE_TIMEOUT_SECONDS,
+            GitSyncProperties.DEFAULT_REMOTE_TIMEOUT_SECONDS);
+    // Git takes 0 as no limit.
+    repoManager.setRemoteTimeoutSeconds(
+        timeout < 1
+            ? GitSyncProperties.DEFAULT_REMOTE_TIMEOUT_SECONDS
+            : (int) Math.min(timeout, MAX_REMOTE_TIMEOUT_SECONDS));
     repoManager.setAuthorName(
         properties.getProperty(
             GitSyncProperties.COMMIT_AUTHOR_NAME, GitSyncProperties.DEFAULT_AUTHOR_NAME));
@@ -1221,71 +1311,6 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     }
     repoManager.setCredentials(
         properties.getProperty(GitSyncProperties.CREDENTIAL_USERNAME, ""), password);
-  }
-
-  /**
-   * Resolves an OIE username to a Git author identity ({name, email}). Falls back to the configured
-   * commitAuthorName/commitAuthorEmail if the user can't be looked up or has no email set.
-   */
-  private String[] resolveAuthorIdentity(String username) {
-    String fallbackName =
-        currentProperties.getProperty(
-            GitSyncProperties.COMMIT_AUTHOR_NAME, GitSyncProperties.DEFAULT_AUTHOR_NAME);
-    String fallbackEmail =
-        currentProperties.getProperty(
-            GitSyncProperties.COMMIT_AUTHOR_EMAIL, GitSyncProperties.DEFAULT_AUTHOR_EMAIL);
-
-    try {
-      UserController userController = ControllerFactory.getFactory().createUserController();
-      User user = userController.getUser(null, username);
-      if (user != null) {
-        String displayName = buildDisplayName(user, username);
-        String email =
-            (user.getEmail() != null && !user.getEmail().isBlank())
-                ? user.getEmail()
-                : username + "@oie.local";
-        return new String[] {displayName, email};
-      }
-    } catch (Exception e) {
-      logger.debug(
-          "Could not resolve user '{}' for commit author", LogSanitiser.clean(username), e);
-    }
-    return new String[] {fallbackName, fallbackEmail};
-  }
-
-  private String buildDisplayName(User user, String username) {
-    StringBuilder sb = new StringBuilder();
-    if (user.getFirstName() != null && !user.getFirstName().isBlank()) {
-      sb.append(user.getFirstName().trim());
-    }
-    if (user.getLastName() != null && !user.getLastName().isBlank()) {
-      if (sb.length() > 0) sb.append(' ');
-      sb.append(user.getLastName().trim());
-    }
-    if (sb.length() == 0) {
-      sb.append(username);
-    }
-    return sb.toString();
-  }
-
-  private String resolveUsername(ServerEventContext context) {
-    if (context == null || context.getUserId() == null) {
-      return "system";
-    }
-    Integer userId = context.getUserId();
-    if (userId == 0) {
-      return "system";
-    }
-    try {
-      UserController userController = ControllerFactory.getFactory().createUserController();
-      User user = userController.getUser(userId, null);
-      if (user != null && user.getUsername() != null) {
-        return user.getUsername();
-      }
-    } catch (Exception e) {
-      logger.debug("Could not resolve username for userId {}", userId, e);
-    }
-    return "user" + userId;
   }
 
   private void recordSuccess(

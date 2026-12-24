@@ -229,6 +229,7 @@ class GitSyncPluginTest {
             props.setProperty(GitSyncProperties.PUSH_ENABLED, "false");
             plugin.init(props);
             plugin.start();
+            plugin.awaitClone();
             assertEquals("work/old (2 commits)",
                     plugin.getStatus().getUnpushedBranches().get(0).toString());
 
@@ -270,6 +271,7 @@ class GitSyncPluginTest {
         void freshInitLocalOnlyRepoExposesEnabledInStatus() {
             plugin.init(baseProperties());
             plugin.start();
+            plugin.awaitClone();
             try {
                 GitSyncStatus status = plugin.getStatus();
                 assertAll(
@@ -289,6 +291,7 @@ class GitSyncPluginTest {
             props.setProperty(GitSyncProperties.ENABLED, "false");
             plugin.init(props);
             plugin.start();
+            plugin.awaitClone();
             GitSyncStatus status = plugin.getStatus();
             assertFalse(status.isEnabled());
             assertFalse(status.isRepoInitialised(),
@@ -299,6 +302,7 @@ class GitSyncPluginTest {
         void getSyncLogIsEmptyAfterFreshInit() {
             plugin.init(baseProperties());
             plugin.start();
+            plugin.awaitClone();
             try {
                 List<?> log = plugin.getSyncLog(50);
                 assertNotNull(log);
@@ -410,6 +414,7 @@ class GitSyncPluginTest {
             plugin.init(props);
             // init+start for the disabled plugin is fine — no repo created.
             plugin.start();
+            plugin.awaitClone();
 
             // A save hook fires, but should return before touching the
             // (non-existent) pending tracker. We can't verify "did nothing"
@@ -426,6 +431,7 @@ class GitSyncPluginTest {
             props.setProperty(GitSyncProperties.SYNC_CHANNELS, "false");
             plugin.init(props);
             plugin.start();
+            plugin.awaitClone();
 
             plugin.save(buildChannel("ch-1", "X"), ServerEventContext.SYSTEM_USER_EVENT_CONTEXT);
             assertFalse(Files.exists(repoPath.resolve(".gitsync-pending/admin")),
@@ -437,6 +443,7 @@ class GitSyncPluginTest {
             Properties props = baseProperties();
             plugin.init(props);
             plugin.start();
+            plugin.awaitClone();
 
             SyncGuard.suppressSync();
             try {
@@ -455,6 +462,7 @@ class GitSyncPluginTest {
             props.setProperty(GitSyncProperties.NODE_ROLE, NodeRole.RECEIVER.name());
             plugin.init(props);
             plugin.start();
+            plugin.awaitClone();
 
             plugin.save(buildChannel("ch-1", "X"),
                     ServerEventContext.SYSTEM_USER_EVENT_CONTEXT);
@@ -484,6 +492,7 @@ class GitSyncPluginTest {
             props.setProperty(GitSyncProperties.ENABLED, "false");
             plugin.init(props);
             plugin.start();
+            plugin.awaitClone();
             // Disabled plugin never opened the repo; testConnection should
             // complain that the manager is not initialised.
             org.junit.jupiter.api.Assertions.assertThrows(Exception.class,
@@ -499,6 +508,7 @@ class GitSyncPluginTest {
         void getPendingReturnsEmptyListBeforeAnySave() throws Exception {
             plugin.init(baseProperties());
             plugin.start();
+            plugin.awaitClone();
             try {
                 PendingChangeList list = plugin.getPending("alice");
                 assertTrue(list.isEmpty());
@@ -512,6 +522,7 @@ class GitSyncPluginTest {
         void getUsersWithPendingIsEmptyByDefault() throws Exception {
             plugin.init(baseProperties());
             plugin.start();
+            plugin.awaitClone();
             try {
                 assertTrue(plugin.getUsersWithPending().isEmpty());
             } finally {
@@ -523,6 +534,7 @@ class GitSyncPluginTest {
         void discardPendingIsNoOpWithoutPriorSaves() throws Exception {
             plugin.init(baseProperties());
             plugin.start();
+            plugin.awaitClone();
             try {
                 plugin.discardPending("alice", "alice");
                 assertTrue(plugin.getUsersWithPending().isEmpty());
@@ -710,6 +722,7 @@ class GitSyncPluginTest {
             props.setProperty(GitSyncProperties.PUSH_RETRY_COUNT, "1");
             plugin.init(props);
             plugin.start();
+            plugin.awaitClone();
         }
 
         private CodeTemplateLibrary library(String... templateIds) {

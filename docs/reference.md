@@ -12,10 +12,10 @@ This page lists the facts about the plugin for the Open Integration Engine (OIE)
 | Setting | Property | Default |
 |---|---|---|
 | Enable Git Sync | `enabled` | `false` |
-| Node Role | `nodeRole` | `BOTH` |
+| Node Role | `nodeRole` | `BOTH`. The plugin refuses a save with any role other than `CONTRIBUTOR`, `RECEIVER` or `BOTH` |
 | Environment Name | `environmentName` | `dev` |
-| Local Repo Path | `repoPath` | `appdata/git-sync-repo` |
-| Remote URL | `remoteUrl` | Blank, which keeps the repository local. A new local repository needs a first commit before the plugin can commit to it. Do not put a user name or token in the URL |
+| Local Repo Path | `repoPath` | `appdata/git-sync-repo`. Give each server [a folder of its own](#use-a-folder-of-its-own-for-the-clone) |
+| Remote URL | `remoteUrl` | Blank, which keeps the repository local. Do not put a user name or token in the URL |
 | Base Branch | `branch` | `main` |
 | Push to remote after each commit | `pushEnabled` | `true` |
 | Authentication Type | `credentialType` | `NONE` |
@@ -45,6 +45,12 @@ This page lists the facts about the plugin for the Open Integration Engine (OIE)
 
 The last four settings (Channels, Code Templates, Global Scripts and Channel Groups) control what this node exports. Imports ignore them. Channel Groups also needs Channels turned on, and a snapshot always includes the configuration map template.
 
+### Use a folder of its own for the clone
+
+**The plugin takes over the folder in Local Repo Path, so never name one that anything else uses.** If the folder already holds a Git repository, even one of another project, a save changes that repository's remote to **Remote URL**. The next Git operation then replaces its tracked files, and work that nobody committed is lost.
+
+When the plugin opens the folder, it also deletes each Git lock file that is older than the start of this server. It cannot tell whether another program or a second server still holds that lock.
+
 ## Properties the panel does not show
 
 | Property | Default | Purpose |
@@ -54,6 +60,7 @@ The last four settings (Channels, Code Templates, Global Scripts and Channel Gro
 | `remoteName` | `origin` | Name of the Git remote |
 | `pushRetryCount` | `3` | Number of push attempts. The plugin always makes at least one. If all fail, it undoes the commit |
 | `pushRetryDelayMs` | `2000` | Wait before the second attempt. It doubles each time, up to 30 seconds |
+| `remoteTimeoutSeconds` | `30` | How long a Git operation waits for a host that sends nothing, from 1 to 3600 seconds. Raise it if a slow host often times out |
 | `lastPromotedCommit` | None | The plugin sets this after each clean promotion |
 | `unfinishedImports` | None | The plugin lists [what an import did not finish](#what-an-import-leaves-unfinished) here. Do not edit it |
 
@@ -132,7 +139,7 @@ Every endpoint is under `/api/extensions/gitsync/` and needs an OIE login.
 
 | Method | Path | Permission | Description |
 |---|---|---|---|
-| GET | `/status` | View Status | Node role, pending count across all users, last commit, error count, recent records and `unpushedBranches`: the name and commit count of each [branch with commits that never reached the remote](using-git-sync.md#find-commits-that-were-never-pushed) |
+| GET | `/status` | View Status | Node role, pending count across all users, last commit, error count, recent records and `unpushedBranches`: the name and commit count of each [branch with commits that never reached the remote](using-git-sync.md#find-commits-that-were-never-pushed). While a clone runs, `cloning` is `true` and the branch details do not change |
 | GET | `/pending?username=X` | View Status | Pending changes for one user (current user if omitted) |
 | POST | `/pending/commit?username=X&message=Y` | Manage Settings | Commits the user's pending changes to their feature branch |
 | POST | `/pending/discard?username=X` | Manage Settings | Discards the user's pending changes |
@@ -143,7 +150,7 @@ Every endpoint is under `/api/extensions/gitsync/` and needs an OIE login.
 | POST | `/apiKey` | Manage Settings | Encrypts and stores the API key in the request body |
 | POST | `/apiKey/_clear` | Manage Settings | Removes the API key, which turns the check off |
 | POST | `/_testConnection` | Manage Settings | Tests the connection to the remote |
-| POST | `/_resetLocalRepo` | Manage Settings | Deletes the local clone and every pending change, then clones again |
+| POST | `/_resetLocalRepo` | Manage Settings | Clones again, then replaces the local clone and deletes every pending change. If the clone fails, it changes nothing |
 | POST | `/promote` | Promote | Imports every artefact type from Git |
 | POST | `/promote/preview` | Promote | Shows what would change without applying it |
 
@@ -151,7 +158,7 @@ Every endpoint is under `/api/extensions/gitsync/` and needs an OIE login.
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `commitHash` | string | Tip of the base branch | Commit to promote from. The plugin resets the working tree to it, so the imported content matches the commit exactly. The request fails if the commit does not exist |
+| `commitHash` | string | Tip of the base branch | Commit to promote from, as a full 40-character hash. The plugin resets the working tree to it, so the imported content matches the commit exactly. The request fails if the commit is not on the base branch |
 | `deploy` | boolean | `false` | Deploys the channels that imported, and any that [still wait for deployment](#what-an-import-leaves-unfinished) after an earlier import. If any part of the import fails, it deploys none and adds a warning. A channel that `overwrite` kept is not a failure, but the import does not deploy it. The engine never deploys a disabled channel, or one that is not valid on the target |
 | `overwrite` | boolean | `true` | Replaces what the target holds. A request that leaves the field out gets the default. `false` keeps a channel that [may have local edits](#how-an-import-finds-local-edits), reports an error for it and lists it in `keptChannelIds`. If a changed library, code template or channel group has different content and a different revision number on the target, `false` makes the import fail and import none of that type |
 | `channelIds` | set | None | Channels to promote. None means all changed channels. It filters channels only, so changed libraries, groups, global scripts and the configuration map still import in full |
@@ -203,7 +210,7 @@ Because `fresh` never removes anything, a warning names each deletion in Git tha
 ```xml
 <promotionResult>
   <success>true</success>
-  <commitHash>abc123...</commitHash>
+  <commitHash>0123456789abcdef0123456789abcdef01234567</commitHash>
   <channelsImported>2</channelsImported>
   <channelsDeployed>2</channelsDeployed>
   <keptChannelIds/>

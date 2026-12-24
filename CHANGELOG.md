@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The settings panel and the `/status` endpoint now report commits in the local
   clone that never reached the remote, with the name and commit count of each
   branch. Turning push on also shows the warning and writes it to the server log.
+- `remoteTimeoutSeconds` limits how long the plugin waits for a silent Git host.
+  The default is 30 seconds.
 - The settings panel can remove the stored Git credential.
 - `/credential` and `/apiKey` set the two secrets, and `/credential/_clear` and
   `/apiKey/_clear` remove them.
@@ -37,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not enforce permissions, so this matters only with an extension that does.
 - The plugin no longer checks out symbolic links from the repository. Links that
   you made in the clone yourself stay.
+- A promotion refuses a `commitHash` unless it is the full hash of a commit on
+  the base branch.
 - The promotion endpoints now refuse requests if the server cannot decrypt the
   configured API key.
 - The security policy said that OIE encrypts the passwords in channels. It does
@@ -44,11 +48,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - A settings save now keeps every property that it leaves out, including the API
-  key and the drift branch pattern. It clears one
-  that is present but empty, including `credentialPassword`.
+  key and the drift branch pattern. It clears one that is present but empty,
+  including `credentialPassword`.
 - **Import from Git** and **Restore from Main** ask for the API key if the server
   has one.
 - A commit or discard for another user now records who asked for it.
+- **Import from Git** applies the commit that you previewed.
+- **Reset Local Repo** clones first and replaces the old clone afterwards, so a
+  failure changes nothing. It refuses to run without a remote URL, or on a folder
+  that is not a clone of that remote. The panel names the commits it would lose.
+- The first clone runs in the background, so OIE starts and deploys its
+  channels without waiting for the Git host. `/status` and the panel say that
+  the clone is running.
+- If a clone failed, the next commit, snapshot, import or connection test tries
+  again. Before, only a save of the settings or a restart did.
+- A deletion stays pending, with an error, while another unmerged branch still
+  has the channel or library, or if merging your branch would leave it on the
+  base branch. The error says what to merge or delete.
+- The plugin refuses to save a node role that does not exist.
+- Commits name the configured commit author as the committer. Before, they
+  named the service account and host of the server.
 - An import with `overwrite` set to false now keeps a channel that may have local
   edits, and reports an error so that a later import tries again. Before, it
   replaced or removed the channel. The default is still true.
@@ -84,6 +103,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A snapshot stops with an error that names each artefact it could not export,
   and commits nothing. Before, it left the artefact out, so the next import
   deleted it from the target.
+- A snapshot also stops if OIE lists a channel, channel group or library that it
+  cannot load. The error gives the ID.
 - A commit stops, and keeps the pending change, if the pending copy of a channel
   is missing or incomplete. Before, the plugin cleared the change. Save the
   channel again, or discard your pending changes.
@@ -102,6 +123,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An import stops with an error if the configured base branch does not exist.
 
 ### Fixed
+- A commit now checks that it is on the branch that reached the remote. Before,
+  a tag with the same name, or another program in the clone, could leave the
+  commit off the branch, and the plugin still cleared the pending changes.
+- A commit or snapshot that fails part-way no longer leaves files in the clone,
+  where they blocked later commits and an import could read them.
+- A commit or snapshot now works in a repository that has no commits. The plugin
+  first adds an empty commit to the base branch.
+- If a branch such as `work/alice` stops Git from creating `work`, the error now
+  names both branches and says what to do.
+- A first clone now works after an earlier attempt failed and someone saved a
+  channel.
+- After a server stopped during a commit, the plugin removes the lock that Git
+  left behind.
+- If saving a pending change fails, the other user who had the same channel or
+  library pending keeps their copy.
+- A commit with nothing to commit says so. Before, the panel showed an older
+  commit.
 - **Committed code template libraries now include the code.** Before, a commit of
   a library wrote only the ID of each template, without its name or code.
   Importing such a file removed the code from the target server. Snapshots were

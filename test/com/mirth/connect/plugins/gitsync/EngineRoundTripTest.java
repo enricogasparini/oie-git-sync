@@ -59,6 +59,7 @@ import com.mirth.connect.server.util.DatabaseUtil;
 import com.mirth.connect.server.util.SqlConfig;
 import com.mirth.connect.util.ChannelDependencyUtil;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -1771,6 +1772,42 @@ class EngineRoundTripTest {
         assertTrue(log.stream().noneMatch(SyncRecord::isSuccess));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"c1", "g1", "A"})
+    void aSnapshotStopsIfTheServerCannotLoadAnArtefact(String broken) throws Exception {
+        useRealChannelControllers();
+        saveRealChannel("c1", "return 1;");
+        source.groupRows.put("g1", new Object[] {1, XML.serialize(group("g1"))});
+        save(source, List.of(library("A", "t1")), List.of(template("t1", "one")));
+        String before = snapshot();
+        assertNotNull(before);
+
+        source.unreadableRows.add(broken);
+        useRealChannelControllers();
+        source.controller = newController();
+
+        IOException failure = assertThrows(IOException.class, this::snapshot);
+        assertTrue(failure.getMessage().contains("could not load " + broken),
+                failure.getMessage());
+        assertEquals(before, inGitHash(SNAPSHOT));
+        source.unreadableRows.clear();
+        assertEquals(before, snapshot());
+    }
+
+    @Test
+    void anExcludedChannelThatTheServerCannotLoadDoesNotStopASnapshot() throws Exception {
+        useRealChannelControllers();
+        saveRealChannel("c1", "return 1;");
+        source.unreadableRows.add("c1");
+        useRealChannelControllers();
+        use(source);
+        assertThrows(IOException.class, () -> source.plugin.triggerFullSync());
+        save(source, List.of(library("A", "t1")), List.of(template("t1", "one")));
+        Files.writeString(source.clone.resolve(".gitsync-ignore"), "c1");
+        source.plugin.update(new Properties());
+        assertNotNull(snapshot());
+    }
+
     @Test
     void aSnapshotKeepsAChannelWhoseExtensionTheServerLacks() throws Exception {
         useRealChannelControllers();
@@ -1897,6 +1934,7 @@ class EngineRoundTripTest {
         when(extensions.getPluginProperties(anyString())).thenAnswer(call -> new Properties());
         server.plugin.init(props);
         server.plugin.start();
+        server.plugin.awaitClone();
         return server;
     }
 

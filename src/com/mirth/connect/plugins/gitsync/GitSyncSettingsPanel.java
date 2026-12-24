@@ -23,6 +23,7 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.swing.BorderFactory;
@@ -364,17 +365,31 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     runImport(false);
   }
 
+  /** Returns the text to confirm a reset. Names the commits that it would delete, if any. */
+  static String resetWarning(String unpushed) {
+    return "Reset Local Repo will:\n\n"
+        + "  1. Clone again from the configured remote\n"
+        + "  2. Replace the local clone with the new one\n"
+        + "  3. Discard ALL pending changes (across all users)\n\n"
+        + "Use this for recovery from stale refs, corrupt working tree, or other "
+        + "local-only Git problems. Anything not yet pushed to Git will be lost.\n"
+        + "If the clone fails, nothing changes.\n\n"
+        + (unpushed.isEmpty() ? "" : "Commits to push first, or lose:\n" + unpushed + "\n\n")
+        + "Continue?";
+  }
+
+  /** Returns what to tell the user after a commit, given the last commit before and after it. */
+  static String commitOutcome(String before, String after) {
+    return Objects.equals(before, after)
+        ? "Git already has these changes, so there was nothing to commit."
+        : "Committed to branch (commit: " + shortHash(after) + ")";
+  }
+
   public void doResetLocalRepo() {
     int response =
         JOptionPane.showConfirmDialog(
             parent,
-            "Reset Local Repo will:\n\n"
-                + "  1. Delete the local Git clone directory\n"
-                + "  2. Re-clone from the configured remote\n"
-                + "  3. Discard ALL pending changes (across all users)\n\n"
-                + "Use this for recovery from stale refs, corrupt working tree, or other "
-                + "local-only Git problems. Anything not yet pushed to Git will be lost.\n\n"
-                + "Continue?",
+            resetWarning(unpushedText.getText()),
             "Reset Local Repo",
             JOptionPane.YES_NO_OPTION,
             JOptionPane.WARNING_MESSAGE);
@@ -383,23 +398,30 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     }
 
     final String workingId = parent.startWorking("Resetting local repo...");
-    SwingWorker<Void, Void> worker =
-        new SwingWorker<Void, Void>() {
+    SwingWorker<Boolean, Void> worker =
+        new SwingWorker<Boolean, Void>() {
           @Override
-          public Void doInBackground() {
+          public Boolean doInBackground() {
             try {
               parent.mirthClient.getServlet(GitSyncServletInterface.class).resetLocalRepo();
+              return true;
             } catch (Exception e) {
               parent.alertThrowable(parent, e);
+              return false;
             }
-            return null;
           }
 
           @Override
           public void done() {
             parent.stopWorking(workingId);
-            parent.alertInformation(
-                parent, "Local repo has been reset and re-cloned from the remote.");
+            try {
+              if (get()) {
+                parent.alertInformation(
+                    parent, "Local repo has been reset and re-cloned from the remote.");
+              }
+            } catch (Exception e) {
+              parent.alertThrowable(parent, e);
+            }
             doRefresh();
           }
         };
@@ -560,7 +582,8 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     applyButton.addActionListener(
         e -> {
           dialog.dispose();
-          executeImport(fresh, deployCheckbox.isSelected(), apiKey);
+          executeImport(
+              applyRequest(fresh, deployCheckbox.isSelected(), preview.getCommitHash()), apiKey);
         });
 
     dialog.setVisible(true);
@@ -580,22 +603,28 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     return text.toString();
   }
 
-  private void executeImport(boolean fresh, boolean deploy, String apiKey) {
+  /** Returns the request that applies a preview. It names the commit that the preview read. */
+  static PromotionRequest applyRequest(boolean fresh, boolean deploy, String previewedCommit) {
+    PromotionRequest request = new PromotionRequest();
+    request.setOverwrite(true);
+    request.setDryRun(false);
+    request.setFresh(fresh);
+    request.setDeploy(deploy);
+    request.setCommitHash(previewedCommit);
+    return request;
+  }
+
+  private void executeImport(PromotionRequest request, String apiKey) {
     final String workingId = parent.startWorking("Importing from Git...");
     SwingWorker<PromotionResult, Void> worker =
         new SwingWorker<PromotionResult, Void>() {
           @Override
           public PromotionResult doInBackground() {
             try {
-              PromotionRequest req = new PromotionRequest();
-              req.setOverwrite(true);
-              req.setDryRun(false);
-              req.setFresh(fresh);
-              req.setDeploy(deploy);
               return parent
                   .mirthClient
                   .getServlet(GitSyncServletInterface.class, null, apiKeyHeader(apiKey))
-                  .promote(req);
+                  .promote(request);
             } catch (Exception e) {
               parent.alertThrowable(parent, e);
               return null;
@@ -796,13 +825,15 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     final String workingId = parent.startWorking("Committing to Git...");
     SwingWorker<GitSyncStatus, Void> worker =
         new SwingWorker<GitSyncStatus, Void>() {
+          private String before;
+
           @Override
           public GitSyncStatus doInBackground() {
             try {
-              return parent
-                  .mirthClient
-                  .getServlet(GitSyncServletInterface.class)
-                  .commitPending(null, message);
+              GitSyncServletInterface servlet =
+                  parent.mirthClient.getServlet(GitSyncServletInterface.class);
+              before = servlet.getStatus().getLastCommitHash();
+              return servlet.commitPending(null, message);
             } catch (Exception e) {
               parent.alertThrowable(parent, e);
               return null;
@@ -815,11 +846,7 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
             try {
               GitSyncStatus status = get();
               if (status != null) {
-                parent.alertInformation(
-                    parent,
-                    "Committed to branch (last commit: "
-                        + shortHash(status.getLastCommitHash())
-                        + ")");
+                parent.alertInformation(parent, commitOutcome(before, status.getLastCommitHash()));
               }
             } catch (Exception e) {
               parent.alertThrowable(parent, e);
@@ -845,16 +872,22 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
 
   // --- Status bar ---
 
+  static String stateText(GitSyncStatus status) {
+    if (!status.isEnabled()) {
+      return "Disabled";
+    }
+    if (status.isCloning()) {
+      return "Cloning the repository";
+    }
+    return status.isRepoInitialised() ? "Active" : "Enabled (repo not initialised)";
+  }
+
   private void updateStatusBar(GitSyncStatus status) {
-    if (status.isEnabled() && status.isRepoInitialised()) {
-      statusIndicator.setText("Active");
-      statusIndicator.setForeground(STATUS_OK);
-    } else if (status.isEnabled()) {
-      statusIndicator.setText("Enabled (repo not initialised)");
-      statusIndicator.setForeground(STATUS_ERROR);
-    } else {
-      statusIndicator.setText("Disabled");
+    statusIndicator.setText(stateText(status));
+    if (!status.isEnabled() || status.isCloning()) {
       statusIndicator.setForeground(STATUS_DISABLED);
+    } else {
+      statusIndicator.setForeground(status.isRepoInitialised() ? STATUS_OK : STATUS_ERROR);
     }
 
     lastSyncLabel.setText(

@@ -30,6 +30,7 @@ public final class GitSyncProperties {
   public static final String PUSH_ENABLED = "pushEnabled";
   public static final String PUSH_RETRY_COUNT = "pushRetryCount";
   public static final String PUSH_RETRY_DELAY_MS = "pushRetryDelayMs";
+  public static final String REMOTE_TIMEOUT_SECONDS = "remoteTimeoutSeconds";
 
   // Credentials
   public static final String CREDENTIAL_TYPE = "credentialType";
@@ -75,4 +76,5 @@ public final class GitSyncProperties {
   public static final String DEFAULT_AUTHOR_EMAIL = "gitsync@oie.local";
   public static final int DEFAULT_PUSH_RETRY_COUNT = 3;
   public static final long DEFAULT_PUSH_RETRY_DELAY_MS = 2000L;
+  public static final int DEFAULT_REMOTE_TIMEOUT_SECONDS = 30;
 }

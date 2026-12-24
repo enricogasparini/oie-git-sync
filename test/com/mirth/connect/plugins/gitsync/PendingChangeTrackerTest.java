@@ -330,6 +330,21 @@ class PendingChangeTrackerTest {
             assertTrue(tracker.getPending("alice").isEmpty(),
                     "A failed write must not record a pending entry pointing at missing files");
         }
+
+        @Test
+        void aFailedWriteLeavesTheCopyOfTheOtherUser() throws Exception {
+            tracker.recordModify("alice", modifyChannel("ch-1", "C", 1), userDir -> {
+                Files.createDirectories(userDir.resolve("channels/ch-1"));
+                Files.writeString(userDir.resolve("channels/ch-1/channel.xml"), "<alice/>");
+            });
+            org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException.class,
+                    () -> tracker.recordModify("bob", modifyChannel("ch-1", "C", 2), userDir -> {
+                        throw new java.io.IOException("disk full");
+                    }));
+            assertEquals(1, tracker.getPending("alice").size());
+            assertTrue(tracker.copyPendingTo("alice", PendingChange.Type.CHANNEL, "ch-1",
+                    Files.createDirectories(repoRoot.resolve("out"))));
+        }
     }
 
     @Nested

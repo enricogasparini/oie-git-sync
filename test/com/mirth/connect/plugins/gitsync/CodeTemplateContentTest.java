@@ -37,6 +37,7 @@ import com.mirth.connect.plugins.gitsync.model.PromotionResult;
 import com.mirth.connect.server.controllers.CodeTemplateController;
 import com.mirth.connect.server.controllers.ControllerFactory;
 import com.mirth.connect.server.controllers.ExtensionController;
+import com.mirth.connect.server.util.SqlConfig;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -81,6 +82,7 @@ class CodeTemplateContentTest {
     private GitSyncPlugin plugin;
     private CodeTemplateController controller;
     private MockedStatic<ControllerFactory> factory;
+    private MockedStatic<SqlConfig> database;
 
     @BeforeAll
     static void initialiseTheEngineSerialiser() throws Exception {
@@ -92,6 +94,7 @@ class CodeTemplateContentTest {
     @BeforeEach
     void setUp() throws Exception {
         factory = mockStatic(ControllerFactory.class, Mockito.RETURNS_DEEP_STUBS);
+        database = mockStatic(SqlConfig.class, Mockito.RETURNS_DEEP_STUBS);
         User alice = new User();
         alice.setId(7);
         alice.setUsername("alice");
@@ -131,12 +134,14 @@ class CodeTemplateContentTest {
         props.setProperty(GitSyncProperties.PUSH_RETRY_COUNT, "1");
         plugin.init(props);
         plugin.start();
+        plugin.awaitClone();
     }
 
     @AfterEach
     void tearDown() {
         plugin.stop();
         factory.close();
+        database.close();
         SyncGuard.clearSuppression();
     }
 
