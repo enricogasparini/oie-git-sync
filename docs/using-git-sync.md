@@ -76,17 +76,23 @@ The default branch pattern includes the date, so today's commit does not publish
 
 ### Find commits that were never pushed
 
-The settings panel shows a warning under the status bar if the local clone has commits that never reached the remote. It names each branch and its number of commits. You see the same warning when you turn push on, and it goes to the server log.
+The settings panel shows a warning under the status bar if the local clone has commits that it has no record of on the remote. It names each branch and its number of commits. You see the same warning when you turn push on, and it goes to the server log.
 
-The plugin does not push these branches for you. Push each one from the local clone with Git:
+The plugin does not push these branches for you, and **not every branch on the list needs a push**. The check does not contact the remote, so it can also list:
+
+- a branch that version 1.0.1 or earlier pushed, if someone then squash-merged it and deleted it on the remote, because those versions kept no record of the push
+- a branch that someone pushed by other means since the last fetch
+- every branch, after you change the remote URL and until the next fetch
+
+Look at each branch in the local clone before you decide. These commands use `origin`, so replace it if you changed [`remoteName`](reference.md#properties-the-panel-does-not-show), and use your base branch in place of `main`:
 
 ```bash
-git push origin <branch>
+git log -p origin/main..<branch>     # show its commits
+git push origin <branch>             # if the remote still needs them
+git branch -D <branch>               # if their content is already merged
 ```
 
-The check does not contact the remote. It uses what the clone learned at its last fetch or push, so it can list a branch that someone pushed by other means.
-
-After you change the remote URL, it can list every branch until the next fetch. A clone without a remote gets no warning.
+Deleting the local branch takes it off the list. **It also deletes any commits that exist nowhere else**, so check them first. A clone without a remote gets no warning.
 
 ### How the plugin compares branches
 
@@ -116,7 +122,7 @@ A snapshot also removes from that branch any channel, library, group or script t
 
 1. Click **Import from Git**. The plugin fetches the base branch and lists what would change.
 2. Review the preview. `REMOVE` means that Git no longer has the artefact, so the import deletes it from this node. It leaves a deployed channel in place and gives a warning. Any errors and warnings appear below the list.
-3. Tick **Deploy channels after import** if you want the plugin to deploy them. If any part of the import fails, it deploys none of them. Fix the errors and import again, which deploys them all.
+3. Tick **Deploy channels after import** if you want the plugin to deploy them. If any part of the import fails, it deploys none of them. Fix the errors and import again with the box ticked, which deploys them all.
 4. Click **Apply**. The import overwrites any local edits to the listed items. It skips any code template that has no code in Git.
 5. Set a value for any new configuration map keys, which arrive empty.
 

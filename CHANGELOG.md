@@ -26,8 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   edits, and reports an error so that a later import tries again. Before, it
   replaced or removed the channel. The default is still true.
 - An import with any error now deploys no channel, and a warning says so. Before,
-  it deployed the channels that had imported. To
-  deploy them, fix the errors and run the same import again.
+  it deployed the channels that had imported. To deploy them, fix the errors and
+  run the same import again.
+- An import with `deploy` set to true now reports an error if a channel fails to
+  deploy, and a later import tries it again. Before, it reported success.
 - A snapshot stops with an error that names each artefact it could not export,
   and commits nothing. Before, it left the artefact out, so the next import
   deleted it from the target.
@@ -79,9 +81,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - If the plugin cannot read a library or channel group in Git, it imports and
   removes none of that type. If it cannot read a channel, it removes no channels.
   A folder with a file missing no longer counts as deleted.
-- An import now covers what changed since an earlier import that had errors, even
-  if Git has gone back to the older version. Before, the target could keep the
-  newer version.
+- The plugin now remembers each artefact that an import did not finish, including
+  a channel that it saved but did not deploy. Later imports try it again, even if
+  an import of other channels succeeds in between or Git goes back to an older
+  version. A warning names any channel still waiting.
 - An import no longer drops a template from its library if the target cannot read
   that template.
 - The import preview in the console now shows errors and warnings.

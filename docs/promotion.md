@@ -51,6 +51,11 @@ Check what `overwrite` and `deploy` do before you send the request:
 - **`overwrite` is `true` if you leave it out.** With `false`, the import keeps any channel that may have local edits and reports an error for it. The [reference](reference.md#how-an-import-finds-local-edits) says how it decides. It also fails for any changed library, code template or channel group whose revision number differs on the target, even if nobody edited it there.
 - **`deploy` set to `true` needs a clean import.** If any part of the import fails, the target deploys no channel and a warning says so. The channels that imported stay on the target, so [fix the errors and send the same request again](#check-the-result) to deploy them all. Warnings alone do not stop deployment.
 
+**One channel with a local edit stops deployment for the whole target.** With `overwrite` set to `false`, the import reports an error for that channel every time, so it deploys nothing until you settle the edit in one of these ways:
+
+- Commit the edit to Git and merge it, then promote again.
+- Replace it by sending `overwrite` as `true`. To replace that channel only, put its ID in [`channelIds`](reference.md#promotion-request), then promote again without `channelIds` to deploy the rest. The filter does not cover libraries and groups, so the first call also overwrites changed ones.
+
 This call imports the changes and deploys the channels:
 
 ```bash
@@ -72,7 +77,9 @@ The endpoint also accepts the fully qualified element name, `<com.mirth.connect.
 
 Look for `<success>true</success>` in the response, because a promotion that reports errors can still return HTTP 200. Both examples below do this.
 
-After an error, fix the cause with the help of [Troubleshooting](troubleshooting.md#imports-and-promotions), then promote again. The target remembers the last commit that imported cleanly, so the next run retries the failed artefacts. It also imports again, and deploys if you ask it to, the channels that imported the first time.
+After an error, fix the cause with the help of [Troubleshooting](troubleshooting.md#imports-and-promotions), then promote again. The target remembers what the import did not finish, so the next run retries it. That includes channels that it saved but did not deploy.
+
+A promotion with `channelIds` leaves the other unfinished channels waiting, and a warning names them. They wait until you promote without `channelIds`.
 
 ## Example: GitHub Actions
 
