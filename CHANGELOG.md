@@ -131,6 +131,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The error names each channel and says what to do.
 - A commit also stops if the server no longer has a channel with a pending edit,
   or if it has one whose deletion is pending.
+- If the plugin cannot read a user's list of pending changes, it now refuses that
+  user's commits, and keeps the copies of the channels and libraries. Before, it
+  took the list as empty, and the next commit deleted the copies.
 - A commit now checks that it is on the branch that reached the remote. Before,
   a tag with the same name, or another program in the clone, could leave the
   commit off the branch, and the plugin still cleared the pending changes.

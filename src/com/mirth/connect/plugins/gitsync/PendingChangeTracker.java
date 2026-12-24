@@ -4,8 +4,8 @@
 
 package com.mirth.connect.plugins.gitsync;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.ObjectWriter;
 import com.fasterxml.jackson.databind.SerializationFeature;
@@ -85,11 +85,12 @@ public class PendingChangeTracker {
       throws IOException {
     lock.lock();
     try {
+      // First, so that a manifest that cannot be read leaves the copies as they are.
+      PendingChangeList list = loadManifest(username);
       if (writer != null) {
         writeArtefact(userDir(username), change, writer);
       }
 
-      PendingChangeList list = loadManifest(username);
       upsert(list, change);
       saveManifest(username, list);
 
@@ -271,7 +272,11 @@ public class PendingChangeTracker {
     }
   }
 
-  /** Returns the pending change list for a user. */
+  /**
+   * Returns the pending change list for a user.
+   *
+   * @throws IOException if the user has a manifest that cannot be read. The pending copies stay.
+   */
   public PendingChangeList getPending(String username) throws IOException {
     lock.lock();
     try {
@@ -356,6 +361,19 @@ public class PendingChangeTracker {
     }
   }
 
+  /** Counts the pending changes of all users, without any whose manifest cannot be read. */
+  public int countPending() throws IOException {
+    int count = 0;
+    for (String user : getUsersWithPending()) {
+      try {
+        count += getPending(user).size();
+      } catch (IOException e) {
+        logger.warn("The count of pending changes leaves out a user", e);
+      }
+    }
+    return count;
+  }
+
   // -----------------------------------------------------------------------
   // Internal helpers
   // -----------------------------------------------------------------------
@@ -389,18 +407,39 @@ public class PendingChangeTracker {
     if (!Files.exists(manifestPath)) {
       return new PendingChangeList(username);
     }
+    PendingChangeList list;
     try {
-      String json = Files.readString(manifestPath, StandardCharsets.UTF_8);
-      PendingChangeList list = MAPPER.readValue(json, PendingChangeList.class);
-      if (list.getUsername() == null || list.getUsername().isBlank()) {
-        list.setUsername(username);
+      JsonNode json = MAPPER.readTree(Files.readString(manifestPath, StandardCharsets.UTF_8));
+      if (!json.path("changes").isArray()) {
+        throw new IOException("It holds no list of changes");
       }
-      return list;
-    } catch (JsonProcessingException e) {
-      logger.warn(
-          "Failed to parse manifest for user {}, starting fresh", LogSanitiser.clean(username), e);
-      return new PendingChangeList(username);
+      list = MAPPER.treeToValue(json, PendingChangeList.class);
+      for (PendingChange change : list.getChanges()) {
+        if (change == null
+            || change.getType() == null
+            || change.getAction() == null
+            || change.getId() == null) {
+          throw new IOException("It holds an incomplete change");
+        }
+      }
+    } catch (IOException e) {
+      // An empty list instead would let the next commit leave out these changes and then delete
+      // their copies.
+      Path folder = Path.of(PENDING_DIR, sanitiseUsername(username));
+      throw new IOException(
+          "Cannot read "
+              + folder.resolve(MANIFEST_FILE)
+              + " in the local clone, which lists the pending changes of this user. The plugin"
+              + " kept the copies beside it, but can neither commit them nor record new changes."
+              + " Restore the file from a backup, or move the folder "
+              + folder
+              + " out of the clone and use Snapshot to Git, which exports what the server holds",
+          e);
     }
+    if (list.getUsername() == null || list.getUsername().isBlank()) {
+      list.setUsername(username);
+    }
+    return list;
   }
 
   private void saveManifest(String username, PendingChangeList list) throws IOException {
@@ -437,7 +476,15 @@ public class PendingChangeTracker {
         if (username.equals(sanitiseUsername(exceptUsername))) {
           continue;
         }
-        PendingChangeList list = loadManifest(username);
+        PendingChangeList list;
+        try {
+          list = loadManifest(username);
+        } catch (IOException e) {
+          // That user cannot commit until someone repairs the file. By then the change is out of
+          // date, and the commit checks for that.
+          logger.warn("Could not take {} {} from another user's pending changes", type, id, e);
+          continue;
+        }
         boolean removed =
             list.getChanges().removeIf(c -> c.getType() == type && id.equals(c.getId()));
         if (removed) {

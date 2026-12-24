@@ -16,6 +16,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mirth.connect.plugins.gitsync.model.PendingChange;
 import com.mirth.connect.plugins.gitsync.model.PendingChangeList;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -26,6 +27,8 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class PendingChangeTrackerTest {
 
@@ -258,16 +261,51 @@ class PendingChangeTrackerTest {
             assertEquals("lib-1", list.getChanges().get(1).getId());
         }
 
-        @Test
-        void corruptedManifestIsTreatedAsEmpty() throws Exception {
-            Path manifest = repoRoot.resolve(".gitsync-pending/broken/manifest.json");
-            Files.createDirectories(manifest.getParent());
-            Files.writeString(manifest, "this is not JSON at all", StandardCharsets.UTF_8);
+        @ParameterizedTest
+        @ValueSource(strings = {"", "\0\0\0", "this is not JSON at all", "null", "{}",
+            "{\"changes\":null}", "{\"changes\":[null]}", "{\"changes\":[{\"id\":\"ch-1\"}]}"})
+        void anUnreadableManifestIsReportedAndKeepsTheCopies(String damaged) throws Exception {
+            saveChannel("alice", "ch-1", "<one/>");
+            saveChannel("alice", "ch-2", "<two/>");
+            Path manifest = repoRoot.resolve(".gitsync-pending/alice/manifest.json");
+            List<PendingChange> before = List.copyOf(tracker.getPending("alice").getChanges());
+            String good = Files.readString(manifest);
+            Files.writeString(manifest, damaged);
 
-            PendingChangeList list = tracker.getPending("broken");
-            assertTrue(list.isEmpty(),
-                    "A corrupt manifest must not crash getPending — starts fresh instead");
-            assertEquals("broken", list.getUsername());
+            IOException unreadable =
+                    assertThrows(IOException.class, () -> tracker.getPending("alice"));
+            assertTrue(unreadable.getMessage().contains(".gitsync-pending/alice/manifest.json"),
+                    unreadable.getMessage());
+            assertThrows(IOException.class, () -> saveChannel("alice", "ch-1", "<new/>"));
+            assertThrows(IOException.class, () -> tracker.recordDelete(
+                    "alice", PendingChange.Type.CHANNEL, "ch-1", "C", true));
+            assertThrows(IOException.class, () -> tracker.clearPending("alice", before));
+            assertEquals(damaged, Files.readString(manifest));
+
+            // Another user's save must not fail because of it.
+            saveChannel("bob", "ch-2", "<bob/>");
+            assertEquals(1, tracker.getPending("bob").size());
+            assertEquals(1, tracker.countPending());
+
+            assertEquals("<one/>", copy("alice", "ch-1"));
+            assertEquals("<two/>", copy("alice", "ch-2"));
+            Files.writeString(manifest, good);
+            assertEquals(2, tracker.getPending("alice").size());
+            Files.writeString(manifest, damaged);
+            tracker.clearPending("alice");
+            assertTrue(tracker.getPending("alice").isEmpty());
+        }
+
+        private void saveChannel(String user, String id, String text) throws Exception {
+            tracker.recordModify(user, modifyChannel(id, "C", 1), dir -> {
+                Files.createDirectories(dir.resolve("channels/" + id));
+                Files.writeString(dir.resolve("channels/" + id + "/channel.xml"), text);
+            });
+        }
+
+        private String copy(String user, String id) throws Exception {
+            return Files.readString(repoRoot.resolve(
+                    ".gitsync-pending/" + user + "/channels/" + id + "/channel.xml"));
         }
 
         @Test

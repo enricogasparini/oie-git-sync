@@ -595,11 +595,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     // Total pending changes across all users
     if (pendingTracker != null) {
       try {
-        int totalPending = 0;
-        for (String user : pendingTracker.getUsersWithPending()) {
-          totalPending += pendingTracker.getPending(user).size();
-        }
-        status.setPendingChangeCount(totalPending);
+        status.setPendingChangeCount(pendingTracker.countPending());
       } catch (Exception e) {
         logger.debug("Failed to count pending changes", e);
       }

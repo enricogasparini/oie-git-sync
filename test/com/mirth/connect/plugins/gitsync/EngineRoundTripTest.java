@@ -2012,6 +2012,30 @@ class EngineRoundTripTest {
         assertNotNull(commit());
     }
 
+    @Test
+    void anUnreadableManifestStopsTheCommitAndKeepsThePendingCopies() throws Exception {
+        useRealChannelHooks();
+        saveRealChannel("c1", "return 1;");
+        saveRealChannel("c2", "return 2;");
+        Path folder = source.clone.resolve(".gitsync-pending/alice");
+        Files.writeString(folder.resolve("manifest.json"), "");
+
+        saveRealChannel("c3", "return 3;");
+        assertFalse(source.plugin.getSyncLog(1).get(0).isSuccess());
+        IOException refusal = assertThrows(IOException.class, this::commit);
+
+        assertTrue(refusal.getMessage().contains("manifest.json"), refusal.getMessage());
+        assertEquals(refusal.getMessage(), source.plugin.getStatus().getLastError());
+        assertNull(inGitHash("refs/heads/work/alice"));
+        for (String id : List.of("c1", "c2")) {
+            assertTrue(Files.exists(folder.resolve("channels/" + id + "/channel.xml")));
+        }
+
+        Files.move(folder, root.resolve("aside"));
+        saveRealChannel("c3", "return 4;");
+        assertNotNull(commit());
+    }
+
     /** Makes the engine's own channel controller call the hooks of the source server. */
     private void useRealChannelHooks() throws Exception {
         useRealChannelControllers();
