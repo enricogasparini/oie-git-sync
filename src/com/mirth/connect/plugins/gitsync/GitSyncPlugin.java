@@ -17,7 +17,6 @@ import com.mirth.connect.model.Channel;
 import com.mirth.connect.model.ChannelGroup;
 import com.mirth.connect.model.ExtensionPermission;
 import com.mirth.connect.model.ServerEventContext;
-import com.mirth.connect.model.User;
 import com.mirth.connect.model.codetemplates.CodeTemplate;
 import com.mirth.connect.model.codetemplates.CodeTemplateLibrary;
 import com.mirth.connect.model.converters.ObjectXMLSerializer;
@@ -37,7 +36,6 @@ import com.mirth.connect.server.controllers.ChannelController;
 import com.mirth.connect.server.controllers.CodeTemplateController;
 import com.mirth.connect.server.controllers.ConfigurationController;
 import com.mirth.connect.server.controllers.ControllerFactory;
-import com.mirth.connect.server.controllers.UserController;
 import com.mirth.connect.util.ConfigurationProperty;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -313,7 +311,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       return;
     }
 
-    String username = resolveUsername(context);
+    String username = EngineUsers.username(context);
     try {
       // Serialise into the user's pending directory (not the main working tree) and record in
       // the user's manifest (also removes from other users' manifests). The file write runs
@@ -346,7 +344,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       return;
     }
 
-    String username = resolveUsername(context);
+    String username = EngineUsers.username(context);
     try {
       // Always record the DELETE. Checking the base-branch working tree here would miss channels
       // committed to a not-yet-merged feature branch (or merged while the local tree is stale),
@@ -388,7 +386,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       return;
     }
 
-    recordLibrary(library, null, resolveUsername(context));
+    recordLibrary(library, null, EngineUsers.username(context));
   }
 
   /**
@@ -435,7 +433,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       return;
     }
 
-    String username = resolveUsername(context);
+    String username = EngineUsers.username(context);
     try {
       // Always record the DELETE — see the channel remove hook for the rationale.
       pendingTracker.recordDelete(
@@ -466,7 +464,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
 
     // Git holds a template as part of its library. The engine saves templates after their library,
     // and does not call the library hook at all if only the code changed.
-    String username = resolveUsername(context);
+    String username = EngineUsers.username(context);
     try {
       CodeTemplateController controller =
           ControllerFactory.getFactory().createCodeTemplateController();
@@ -939,7 +937,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
         };
 
     // Resolve the OIE user to a Git author identity
-    String[] author = resolveAuthorIdentity(username);
+    String[] author = EngineUsers.authorIdentity(username, currentProperties);
 
     String hash =
         repoManager.commitToBranch(
@@ -982,27 +980,11 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
         currentProperties.getProperty(
             GitSyncProperties.COMMIT_BRANCH_PATTERN,
             GitSyncProperties.DEFAULT_COMMIT_BRANCH_PATTERN);
-    String date = LocalDate.now().toString();
-    String sanitisedUsername = username.toLowerCase().replaceAll("[^a-z0-9-]", "-");
-
-    String resolved =
-        pattern
-            .replace("{username}", sanitisedUsername)
-            .replace("{date}", date)
-            .replace("{environment}", environmentName)
-            .replace(
-                "{branch}",
-                currentProperties.getProperty(
-                    GitSyncProperties.BRANCH, GitSyncProperties.DEFAULT_BRANCH));
-
-    // Sanitise: no leading slash, no double slashes, no trailing slash
-    resolved = resolved.replaceAll("/+", "/").replaceAll("^/|/$", "");
-
+    String resolved = expandPattern(pattern, username);
     if (resolved.isBlank()) {
       logger.warn("Branch pattern '{}' resolved to empty, using fallback", pattern);
-      return "gitsync/" + sanitisedUsername;
+      return expandPattern("gitsync/{username}", username);
     }
-
     return resolved;
   }
 
@@ -1011,29 +993,24 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
    * Defaults to "prod-drift/{date}" if the stored pattern resolves to empty.
    */
   private String resolveDriftBranchPattern(String username) {
-    String pattern = currentProperties.getProperty(GitSyncProperties.DRIFT_BRANCH_PATTERN, "");
-    if (pattern.isBlank()) {
-      return "prod-drift/" + LocalDate.now();
-    }
-    String date = LocalDate.now().toString();
-    String sanitisedUsername = username.toLowerCase().replaceAll("[^a-z0-9-]", "-");
-
     String resolved =
-        pattern
-            .replace("{username}", sanitisedUsername)
-            .replace("{date}", date)
-            .replace("{environment}", environmentName)
-            .replace(
-                "{branch}",
-                currentProperties.getProperty(
-                    GitSyncProperties.BRANCH, GitSyncProperties.DEFAULT_BRANCH));
+        expandPattern(
+            currentProperties.getProperty(GitSyncProperties.DRIFT_BRANCH_PATTERN, ""), username);
+    return resolved.isBlank() ? "prod-drift/" + LocalDate.now() : resolved;
+  }
 
-    resolved = resolved.replaceAll("/+", "/").replaceAll("^/|/$", "");
-
-    if (resolved.isBlank()) {
-      return "prod-drift/" + date;
-    }
-    return resolved;
+  private String expandPattern(String pattern, String username) {
+    return pattern
+        .replace("{username}", username.toLowerCase().replaceAll("[^a-z0-9-]", "-"))
+        .replace("{date}", LocalDate.now().toString())
+        .replace("{environment}", environmentName)
+        .replace(
+            "{branch}",
+            currentProperties.getProperty(
+                GitSyncProperties.BRANCH, GitSyncProperties.DEFAULT_BRANCH))
+        // No leading slash, no double slashes, no trailing slash
+        .replaceAll("/+", "/")
+        .replaceAll("^/|/$", "");
   }
 
   private String buildBatchCommitMessage(String username, int channelCount, int libraryCount) {
@@ -1221,71 +1198,6 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     }
     repoManager.setCredentials(
         properties.getProperty(GitSyncProperties.CREDENTIAL_USERNAME, ""), password);
-  }
-
-  /**
-   * Resolves an OIE username to a Git author identity ({name, email}). Falls back to the configured
-   * commitAuthorName/commitAuthorEmail if the user can't be looked up or has no email set.
-   */
-  private String[] resolveAuthorIdentity(String username) {
-    String fallbackName =
-        currentProperties.getProperty(
-            GitSyncProperties.COMMIT_AUTHOR_NAME, GitSyncProperties.DEFAULT_AUTHOR_NAME);
-    String fallbackEmail =
-        currentProperties.getProperty(
-            GitSyncProperties.COMMIT_AUTHOR_EMAIL, GitSyncProperties.DEFAULT_AUTHOR_EMAIL);
-
-    try {
-      UserController userController = ControllerFactory.getFactory().createUserController();
-      User user = userController.getUser(null, username);
-      if (user != null) {
-        String displayName = buildDisplayName(user, username);
-        String email =
-            (user.getEmail() != null && !user.getEmail().isBlank())
-                ? user.getEmail()
-                : username + "@oie.local";
-        return new String[] {displayName, email};
-      }
-    } catch (Exception e) {
-      logger.debug(
-          "Could not resolve user '{}' for commit author", LogSanitiser.clean(username), e);
-    }
-    return new String[] {fallbackName, fallbackEmail};
-  }
-
-  private String buildDisplayName(User user, String username) {
-    StringBuilder sb = new StringBuilder();
-    if (user.getFirstName() != null && !user.getFirstName().isBlank()) {
-      sb.append(user.getFirstName().trim());
-    }
-    if (user.getLastName() != null && !user.getLastName().isBlank()) {
-      if (sb.length() > 0) sb.append(' ');
-      sb.append(user.getLastName().trim());
-    }
-    if (sb.length() == 0) {
-      sb.append(username);
-    }
-    return sb.toString();
-  }
-
-  private String resolveUsername(ServerEventContext context) {
-    if (context == null || context.getUserId() == null) {
-      return "system";
-    }
-    Integer userId = context.getUserId();
-    if (userId == 0) {
-      return "system";
-    }
-    try {
-      UserController userController = ControllerFactory.getFactory().createUserController();
-      User user = userController.getUser(userId, null);
-      if (user != null && user.getUsername() != null) {
-        return user.getUsername();
-      }
-    } catch (Exception e) {
-      logger.debug("Could not resolve username for userId {}", userId, e);
-    }
-    return "user" + userId;
   }
 
   private void recordSuccess(
