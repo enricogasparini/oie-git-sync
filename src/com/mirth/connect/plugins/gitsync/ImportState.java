@@ -1,0 +1,218 @@
+/*
+ * SPDX-License-Identifier: MPL-2.0
+ */
+
+package com.mirth.connect.plugins.gitsync;
+
+import java.net.URLDecoder;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Properties;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.function.Consumer;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+import org.eclipse.jgit.lib.ObjectId;
+
+/**
+ * What this server has imported from Git, and what it still has to finish.
+ *
+ * <p>The server matches the last clean commit, except for the artefacts listed here. An artefact is
+ * on the list if an import that included it had an error, or if it is a channel that an import
+ * saved but did not deploy. Only an import or a deployment of that artefact takes it off again, so
+ * an import of something else never loses it.
+ */
+final class ImportState {
+
+  private static final Logger logger = LogManager.getLogger(ImportState.class);
+
+  enum Kind {
+    CHANNEL,
+    LIBRARY,
+    GROUP,
+    SCRIPTS
+  }
+
+  /** Where the state is kept between imports. */
+  interface Store {
+    ImportState load();
+
+    /** Applies a change to the latest state, as one step, and saves it. */
+    void update(Consumer<ImportState> change);
+  }
+
+  /** What one import did. */
+  record Outcome(
+      String commit,
+      boolean clean,
+      boolean deploy,
+      Map<Kind, Set<String>> covered,
+      Set<String> savedChannels,
+      Set<String> notDeployable) {}
+
+  private static final class Entry {
+    /** The commit that the server's copy of the channel came from, or an empty string. */
+    private String commit = "";
+
+    private boolean retry;
+    private boolean deploy;
+  }
+
+  private String lastCommit = "";
+  private final Map<Kind, Map<String, Entry>> unfinished = new TreeMap<>();
+
+  ImportState() {
+    for (Kind kind : Kind.values()) {
+      unfinished.put(kind, new TreeMap<>());
+    }
+  }
+
+  static ImportState from(Properties properties) {
+    ImportState state = new ImportState();
+    state.lastCommit = properties.getProperty(GitSyncProperties.LAST_PROMOTED_COMMIT, "").trim();
+    for (String item :
+        properties.getProperty(GitSyncProperties.UNFINISHED_IMPORTS, "").split(",")) {
+      if (item.isBlank()) {
+        continue;
+      }
+      String[] parts = item.trim().split(":", -1);
+      try {
+        Entry entry = new Entry();
+        entry.commit = parts[2];
+        entry.retry = parts[3].contains("r");
+        entry.deploy = parts[3].contains("d");
+        state
+            .unfinished
+            .get(Kind.valueOf(parts[0]))
+            .put(URLDecoder.decode(parts[1], StandardCharsets.UTF_8), entry);
+      } catch (IllegalArgumentException | ArrayIndexOutOfBoundsException e) {
+        logger.warn(
+            "Ignored an entry of {} that is not valid: {}",
+            GitSyncProperties.UNFINISHED_IMPORTS,
+            LogSanitiser.clean(item));
+      }
+    }
+    return state;
+  }
+
+  void writeTo(Properties properties) {
+    List<String> items = new ArrayList<>();
+    unfinished.forEach(
+        (kind, entries) ->
+            entries.forEach(
+                (id, entry) ->
+                    items.add(
+                        kind
+                            + ":"
+                            + URLEncoder.encode(id, StandardCharsets.UTF_8)
+                            + ":"
+                            + entry.commit
+                            + ":"
+                            + (entry.retry ? "r" : "")
+                            + (entry.deploy ? "d" : ""))));
+    if (items.isEmpty()) {
+      properties.remove(GitSyncProperties.UNFINISHED_IMPORTS);
+    } else {
+      properties.setProperty(GitSyncProperties.UNFINISHED_IMPORTS, String.join(",", items));
+    }
+    if (!lastCommit.isEmpty()) {
+      properties.setProperty(GitSyncProperties.LAST_PROMOTED_COMMIT, lastCommit);
+    }
+  }
+
+  /** Returns the last commit that imported cleanly, or null. */
+  String lastCommit() {
+    return lastCommit.isEmpty() ? null : lastCommit;
+  }
+
+  /** Returns the commit that the server's copy of a channel last came from, or null. */
+  String commitOf(String channelId) {
+    Entry entry = unfinished.get(Kind.CHANNEL).get(channelId);
+    String commit = entry == null ? lastCommit : entry.commit;
+    return ObjectId.isId(commit) ? commit : null;
+  }
+
+  /** Returns the artefacts whose last import had an error. */
+  Set<String> toRetry(Kind kind) {
+    Set<String> ids = new HashSet<>();
+    unfinished
+        .get(kind)
+        .forEach(
+            (id, entry) -> {
+              if (entry.retry) {
+                ids.add(id);
+              }
+            });
+    return ids;
+  }
+
+  /** Returns the channels that an import saved and should have deployed, but did not. */
+  Set<String> toDeploy() {
+    Set<String> ids = new HashSet<>();
+    unfinished
+        .get(Kind.CHANNEL)
+        .forEach(
+            (id, entry) -> {
+              if (entry.deploy) {
+                ids.add(id);
+              }
+            });
+    return ids;
+  }
+
+  /** Records an import, before its deployment starts. */
+  void imported(Outcome outcome) {
+    outcome.covered().forEach((kind, ids) -> ids.forEach(id -> record(kind, id, outcome)));
+    if (outcome.clean()) {
+      lastCommit = outcome.commit();
+    }
+  }
+
+  private void record(Kind kind, String id, Outcome outcome) {
+    Entry entry = unfinished.get(kind).get(id);
+    if (entry == null) {
+      entry = new Entry();
+      entry.commit = kind == Kind.CHANNEL ? lastCommit : "";
+    }
+    // After an error, every artefact of that import stays on the list, even if it was saved. Git
+    // may go back to the version of the last clean import, which no comparison would then show.
+    entry.retry = !outcome.clean();
+    if (kind == Kind.CHANNEL) {
+      boolean saved = outcome.savedChannels().contains(id);
+      if (saved) {
+        entry.commit = outcome.commit();
+      }
+      if (outcome.notDeployable().contains(id)) {
+        entry.deploy = false;
+      } else if (saved && outcome.deploy()) {
+        entry.deploy = true;
+      }
+    }
+    unfinished.get(kind).put(id, entry);
+    dropIfFinished(kind, id);
+  }
+
+  /** Records that channels no longer wait for deployment. */
+  void deployed(Collection<String> channelIds) {
+    for (String id : channelIds) {
+      Entry entry = unfinished.get(Kind.CHANNEL).get(id);
+      if (entry != null) {
+        entry.deploy = false;
+        dropIfFinished(Kind.CHANNEL, id);
+      }
+    }
+  }
+
+  private void dropIfFinished(Kind kind, String id) {
+    Entry entry = unfinished.get(kind).get(id);
+    if (!entry.retry && !entry.deploy) {
+      unfinished.get(kind).remove(id);
+    }
+  }
+}

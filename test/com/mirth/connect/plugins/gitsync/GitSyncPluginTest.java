@@ -42,6 +42,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Properties;
+import java.util.function.Consumer;
 
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
@@ -618,7 +619,20 @@ class GitSyncPluginTest {
                     PromotionRequest request = new PromotionRequest();
                     request.setDeploy(false);
                     var result = new PromotionService(receiver, new ArtifactSerializer(target))
-                            .promote(request, first, List.of(first));
+                            .promote(request, new ImportState.Store() {
+                                @Override
+                                public ImportState load() {
+                                    Properties state = new Properties();
+                                    state.setProperty(
+                                            GitSyncProperties.LAST_PROMOTED_COMMIT, first);
+                                    return ImportState.from(state);
+                                }
+
+                                @Override
+                                public void update(Consumer<ImportState> change) {
+                                    change.accept(load());
+                                }
+                            });
                     assertTrue(result.isSuccess(), String.valueOf(result.getErrors()));
                 } finally {
                     receiver.close();

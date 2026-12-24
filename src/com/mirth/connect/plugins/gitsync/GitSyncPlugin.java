@@ -53,9 +53,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.function.Consumer;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.eclipse.jgit.lib.ObjectId;
 
 /**
  * Main plugin class implementing ServicePlugin (lifecycle/configuration), ChannelPlugin
@@ -372,6 +372,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
 
   @Override
   public void remove(Channel channel, ServerEventContext context) {
+    noLongerWaitsForDeployment(channel.getId());
     if (!enabled || !syncChannels || SyncGuard.isSuppressed() || !isContributor()) {
       return;
     }
@@ -397,7 +398,9 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
   }
 
   @Override
-  public void deploy(Channel channel, ServerEventContext context) {}
+  public void deploy(Channel channel, ServerEventContext context) {
+    noLongerWaitsForDeployment(channel.getId());
+  }
 
   @Override
   public void deploy(ServerEventContext context) {}
@@ -1096,25 +1099,12 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       throw new IllegalStateException("Git repository is not initialised");
     }
 
-    // Resolve the lastPromotedCommit (fresh mode ignores it)
-    String lastPromoted =
-        request.isFresh()
-            ? ""
-            : currentProperties.getProperty(GitSyncProperties.LAST_PROMOTED_COMMIT, "");
-
-    PromotionService svc = new PromotionService(repoManager, serializer);
-    PromotionResult result = svc.promote(request, lastPromoted, importedCommits());
-
-    // Persist the promoted commit for the next incremental diff — but only when every artefact
-    // imported cleanly. Advancing past a partial failure would drop the failed artefacts out of
-    // the next diff and silently never retry them.
-    if (!request.isDryRun() && result.isSuccess() && result.getCommitHash() != null) {
-      persistLastPromotedCommit(result.getCommitHash());
-    } else if (!request.isDryRun() && !result.isSuccess()) {
+    PromotionResult result =
+        new PromotionService(repoManager, serializer).promote(request, importState);
+    if (!request.isDryRun() && !result.isSuccess()) {
       logger.warn(
-          "Promotion completed with errors - lastPromotedCommit not advanced; "
-              + "failed artefacts will be retried on the next promotion");
-      recordPartImport(result.getCommitHash());
+          "Promotion completed with errors - the next promotion tries the unfinished artefacts"
+              + " again");
     }
 
     // Audit log
@@ -1131,49 +1121,39 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     return result;
   }
 
-  /** Returns the last commit that imported cleanly, then each one since whose import had errors. */
-  private List<String> importedCommits() {
-    List<String> commits = new ArrayList<>();
-    for (String key :
-        List.of(
-            GitSyncProperties.LAST_PROMOTED_COMMIT, GitSyncProperties.PARTLY_IMPORTED_COMMITS)) {
-      for (String commit : currentProperties.getProperty(key, "").split(",")) {
-        if (ObjectId.isId(commit.trim())) {
-          commits.add(commit.trim());
+  /** Keeps the state of the imports in the plugin's properties. */
+  private final ImportState.Store importState =
+      new ImportState.Store() {
+        @Override
+        public synchronized ImportState load() {
+          return ImportState.from(currentProperties);
         }
-      }
-    }
-    return commits;
-  }
 
-  private void recordPartImport(String commitHash) {
-    if (commitHash != null && !importedCommits().contains(commitHash)) {
-      String earlier = currentProperties.getProperty(GitSyncProperties.PARTLY_IMPORTED_COMMITS, "");
-      persistImportState(
-          GitSyncProperties.PARTLY_IMPORTED_COMMITS,
-          earlier.isBlank() ? commitHash : earlier + "," + commitHash);
-    }
-  }
+        @Override
+        public synchronized void update(Consumer<ImportState> change) {
+          ImportState state = load();
+          change.accept(state);
+          Properties props = new Properties();
+          props.putAll(currentProperties);
+          state.writeTo(props);
+          if (props.equals(currentProperties)) {
+            return;
+          }
+          currentProperties = props;
+          try {
+            ControllerFactory.getFactory()
+                .createExtensionController()
+                .setPluginProperties(PLUGIN_POINT, props);
+          } catch (Exception e) {
+            logger.warn("Failed to persist what the import did", e);
+          }
+        }
+      };
 
-  private void persistLastPromotedCommit(String commitHash) {
-    persistImportState(GitSyncProperties.LAST_PROMOTED_COMMIT, commitHash);
-  }
-
-  private void persistImportState(String key, String value) {
-    try {
-      Properties props = new Properties();
-      props.putAll(currentProperties);
-      if (key.equals(GitSyncProperties.LAST_PROMOTED_COMMIT)) {
-        // A clean import covers what the earlier ones left undone.
-        props.remove(GitSyncProperties.PARTLY_IMPORTED_COMMITS);
-      }
-      props.setProperty(key, value);
-      currentProperties = props;
-      ControllerFactory.getFactory()
-          .createExtensionController()
-          .setPluginProperties(PLUGIN_POINT, props);
-    } catch (Exception e) {
-      logger.warn("Failed to persist {}", key, e);
+  /** Takes a channel that someone deployed or deleted off the list of those left to deploy. */
+  private void noLongerWaitsForDeployment(String channelId) {
+    if (currentProperties != null && importState.load().toDeploy().contains(channelId)) {
+      importState.update(state -> state.deployed(List.of(channelId)));
     }
   }
 

@@ -56,8 +56,8 @@ public final class GitSyncProperties {
   // Internal state
   public static final String LAST_PROMOTED_COMMIT = "lastPromotedCommit";
 
-  /** Commits whose import had errors since the last clean one, separated by commas. */
-  public static final String PARTLY_IMPORTED_COMMITS = "partlyImportedCommits";
+  /** Artefacts that an import could not finish. Written and read by ImportState. */
+  public static final String UNFINISHED_IMPORTS = "unfinishedImports";
 
   /** Returns true if these properties turn both Git Sync and push on. */
   public static boolean pushes(Properties properties) {

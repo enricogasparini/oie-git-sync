@@ -162,7 +162,8 @@ public class GitSyncStatus implements Serializable {
     }
     return text.append(
             ". Turning push on does not send them all: each commit sends only the branch it goes"
-                + " to. Push the others from the clone with Git.")
+                + " to. The list can include a branch that was merged and deleted on the remote, so"
+                + " check each one before you push or delete it.")
         .toString();
   }
 
