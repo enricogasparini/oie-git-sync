@@ -40,6 +40,10 @@ public class ArtifactSerializer {
   private static final ObjectWriter JSON_WRITER =
       new ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT).writer();
 
+  /** The folders of the repository that the plugin writes and reads. */
+  static final List<String> SYNCED_FOLDERS =
+      List.of("channels", "code-templates", "global-scripts", "channel-groups", "config-map");
+
   private final Path repoPath;
 
   public ArtifactSerializer(Path repoPath) {

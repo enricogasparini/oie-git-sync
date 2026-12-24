@@ -716,10 +716,6 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
           totalCount[0] += syncRecords.size();
         };
 
-    // Stage everything under the synced directories
-    List<String> pathsToAdd =
-        List.of("channels", "code-templates", "global-scripts", "channel-groups", "config-map");
-
     String message = String.format("[%s] Full sync: %d artefacts", environmentName, totalCount[0]);
     // Note: totalCount is computed inside the callback so the message above is stale (0).
     // Override after the callback runs by using the syncRecords list size.
@@ -727,7 +723,9 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     // and recompute the message after - simpler to use a generic message.
     message = String.format("[%s] Full sync (%s)", environmentName, LocalDate.now());
 
-    String hash = repoManager.commitToBranch(fullSyncBranch, fileOps, pathsToAdd, null, message);
+    String hash =
+        repoManager.commitToBranch(
+            fullSyncBranch, fileOps, ArtifactSerializer.SYNCED_FOLDERS, null, message);
 
     if (hash != null) {
       // Stamp the commit hash onto all success records and add to log

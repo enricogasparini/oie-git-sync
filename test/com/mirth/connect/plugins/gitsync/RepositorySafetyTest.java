@@ -112,6 +112,67 @@ class RepositorySafetyTest {
         return settings;
     }
 
+    // --- Commits reach the branch ---
+
+    @ParameterizedTest
+    @ValueSource(strings = {BRANCH, "main", "origin/main"})
+    void aTagWithTheNameOfABranchDoesNotDivertACommit(String tag) throws Exception {
+        pushFromOutside("HEAD:refs/tags/" + tag);
+        manager.init(url);
+        for (String file : List.of("channels/a.xml", "channels/b.xml")) {
+            assertEquals(commit(BRANCH, file), remote("refs/heads/" + BRANCH));
+            assertNotNull(remote("refs/heads/" + BRANCH + ":" + file));
+        }
+    }
+
+    @Test
+    void refusesToCommitIfSomethingMovedTheClone() throws Exception {
+        manager.init(url);
+        IOException refusal = assertThrows(IOException.class, () -> manager.commitToBranch(BRANCH,
+                tree -> {
+                    try (Git git = Git.open(clone.toFile())) {
+                        git.checkout().setName("main").call();
+                    } catch (Exception e) {
+                        throw new IOException(e);
+                    }
+                    write(tree, "channels/a.xml", "a");
+                }, List.of("channels"), null, "Lost?"));
+        assertTrue(refusal.getMessage().contains("stay pending"), refusal.getMessage());
+        assertEquals(null, remote("refs/heads/" + BRANCH));
+        assertEquals(commit(BRANCH, "channels/a.xml"), remote("refs/heads/" + BRANCH));
+    }
+
+    @Test
+    void aCloneThatMovedGetsNoStrayCommitOnTheBaseBranch() throws Exception {
+        // With no remote, nothing would reset the base branch afterwards.
+        manager.init(null);
+        try (Git git = Git.open(clone.toFile())) {
+            git.commit().setAllowEmpty(true).setMessage("seed").setSign(false).call();
+            var before = git.getRepository().resolve("refs/heads/main");
+            assertThrows(IOException.class, () -> manager.commitToBranch(BRANCH, tree -> {
+                git.getRepository().updateRef("HEAD").link("refs/heads/main");
+                write(tree, "channels/a.xml", "a");
+            }, List.of("channels"), null, "Stray?"));
+            assertEquals(before, git.getRepository().resolve("refs/heads/main"));
+        }
+    }
+
+    @Test
+    void theCommitterIsTheConfiguredIdentity() throws Exception {
+        manager.setAuthorName("Git Sync");
+        manager.setAuthorEmail("sync@example.invalid");
+        manager.init(url);
+        String hash = manager.commitToBranch(BRANCH, tree -> write(tree, "channels/a.xml", "a"),
+                List.of("channels"), null, "Edit", "Alice", "alice@example.invalid");
+        try (Git git = Git.open(bare.toFile()); RevWalk walk = new RevWalk(git.getRepository())) {
+            RevCommit commit = walk.parseCommit(git.getRepository().resolve(hash));
+            PersonIdent committer = commit.getCommitterIdent();
+            assertEquals("Git Sync <sync@example.invalid>",
+                    committer.getName() + " <" + committer.getEmailAddress() + ">");
+            assertEquals("Alice", commit.getAuthorIdent().getName());
+        }
+    }
+
     // --- A Git host that does not answer ---
 
     /** A host that accepts a connection and then says nothing. */
@@ -173,6 +234,28 @@ class RepositorySafetyTest {
         running.join();
         assertTrue(manager.shutDown(1));
         assertThrows(IOException.class, () -> manager.init(url));
+    }
+
+    // --- What a stopped operation leaves ---
+
+    @Test
+    void aCommitThatFailsPartWayLeavesNoFilesBehind() throws Exception {
+        manager.init(url);
+        commit(BRANCH, "channels/X/channel.xml");
+        write(clone, ".gitsync-pending/bob/manifest.json", "{}");
+        write(clone, ".gitsync-ignore", "id");
+        assertThrows(IOException.class, () -> manager.commitToBranch("work/bob", tree -> {
+            write(tree, "channels/X/channel.xml", "not reviewed");
+            write(tree, "config-map/y", "not reviewed");
+            throw new IOException("stopped");
+        }, List.of("channels"), null, "Fails"));
+
+        manager.fetchAndReset();
+        assertFalse(Files.exists(clone.resolve("channels/X/channel.xml")));
+        assertFalse(Files.exists(clone.resolve("config-map/y")));
+        assertTrue(Files.exists(clone.resolve(".gitsync-pending/bob/manifest.json")));
+        assertTrue(Files.exists(clone.resolve(".gitsync-ignore")));
+        assertNotNull(commit(BRANCH, "channels/Y/channel.xml"));
     }
 
     // --- Clone and reset ---
