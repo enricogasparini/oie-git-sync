@@ -15,7 +15,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.stream.Stream;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.eclipse.jgit.api.AddCommand;
@@ -28,7 +27,9 @@ import org.eclipse.jgit.api.errors.GitAPIException;
 import org.eclipse.jgit.api.errors.RefNotFoundException;
 import org.eclipse.jgit.api.errors.TransportException;
 import org.eclipse.jgit.diff.DiffEntry;
+import org.eclipse.jgit.dircache.DirCache;
 import org.eclipse.jgit.errors.MissingObjectException;
+import org.eclipse.jgit.lib.FileMode;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.ObjectReader;
 import org.eclipse.jgit.lib.Ref;
@@ -145,6 +146,7 @@ public class GitRepoManager {
         logger.info("Initialising new Git repository at {}", repoPath);
         Files.createDirectories(repoPath);
         git = Git.init().setDirectory(repoDir).setInitialBranch(branch).call();
+        useNoSymlinks();
       }
 
       logger.info("Git repository ready at {}", repoPath);
@@ -176,19 +178,22 @@ public class GitRepoManager {
   /**
    * Makes Git check out a symbolic link as a small text file. Otherwise a link in the repository
    * could make the plugin read or replace a file outside the clone. Removes the links that an
-   * earlier version checked out, and the next operation puts the text files in their place.
+   * earlier version checked out, and the next operation puts the text files in their place. Other
+   * links in the folder stay, because Git did not make them.
    */
   private void useNoSymlinks() throws IOException {
     StoredConfig config = git.getRepository().getConfig();
     if (!config.getBoolean("core", "symlinks", true)) {
       return;
     }
-    List<Path> links;
-    try (Stream<Path> files = Files.walk(repoPath)) {
-      links = files.filter(file -> !file.equals(repoPath) && Files.isSymbolicLink(file)).toList();
-    }
-    for (Path link : links) {
-      Files.delete(link);
+    DirCache tracked = git.getRepository().readDirCache();
+    for (int i = 0; i < tracked.getEntryCount(); i++) {
+      if (FileMode.SYMLINK.equals(tracked.getEntry(i).getFileMode())) {
+        Path link = repoPath.resolve(tracked.getEntry(i).getPathString());
+        if (Files.isSymbolicLink(link)) {
+          Files.delete(link);
+        }
+      }
     }
     config.setBoolean("core", null, "symlinks", false);
     config.save();

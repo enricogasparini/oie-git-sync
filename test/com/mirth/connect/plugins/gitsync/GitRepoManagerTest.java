@@ -436,6 +436,33 @@ class GitRepoManagerTest {
         }
 
         @Test
+        void aRepositoryWithoutARemoteHoldsNoLinksEither() throws Exception {
+            GitRepoManager mgr = new GitRepoManager(root.resolve("clone"));
+            mgr.init(null);
+            mgr.close();
+            try (Git git = Git.open(root.resolve("clone").toFile())) {
+                assertFalse(git.getRepository().getConfig().getBoolean("core", "symlinks", true));
+            }
+        }
+
+        @Test
+        void keepsTheLinksThatAnAdministratorMade() throws Exception {
+            String url = remoteWithLinks();
+            Path clone = root.resolve("clone");
+            Git.cloneRepository().setURI(url).setDirectory(clone.toFile()).call().close();
+            for (String own : List.of(".git/objects/shared", "notes", "config-map/own")) {
+                Files.createSymbolicLink(clone.resolve(own), outside);
+            }
+            GitRepoManager mgr = new GitRepoManager(clone);
+            mgr.init(url);
+            mgr.close();
+            assertFalse(Files.isSymbolicLink(clone.resolve("channels")));
+            for (String own : List.of(".git/objects/shared", "notes", "config-map/own")) {
+                assertTrue(Files.isSymbolicLink(clone.resolve(own)), own);
+            }
+        }
+
+        @Test
         void aNewCloneNeverWritesThroughALink() throws Exception {
             GitRepoManager mgr = new GitRepoManager(root.resolve("clone"));
             mgr.init(remoteWithLinks());
