@@ -130,6 +130,7 @@ class GitRepoManagerTest {
                 "https://alice:s3cret@github.com/foo/bar.git                 | https://github.com/foo/bar.git",
                 "https://ghp_tokenvalue@github.com/foo/bar.git                | https://github.com/foo/bar.git",
                 "https://x-access-token:ghs_abc@github.com/foo/bar.git        | https://github.com/foo/bar.git",
+                "https://alice:s3/cr@t/x@github.com/foo/bar.git              | https://github.com/foo/bar.git",
                 "http://user:pass@internal.example:8080/git/thing.git         | http://internal.example:8080/git/thing.git"
         })
         void userinfoIsStrippedFromHttpAndHttpsUrls(String input, String expected) {
