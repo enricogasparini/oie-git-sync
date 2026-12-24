@@ -7,6 +7,7 @@ package com.mirth.connect.plugins.gitsync;
 import static com.mirth.connect.client.core.api.servlets.ExtensionServletInterface.OPERATION_PLUGIN_PROPERTIES_GET;
 import static com.mirth.connect.client.core.api.servlets.ExtensionServletInterface.OPERATION_PLUGIN_PROPERTIES_SET;
 import static com.mirth.connect.plugins.gitsync.GitSyncServletInterface.PERMISSION_MANAGE;
+import static com.mirth.connect.plugins.gitsync.GitSyncServletInterface.PERMISSION_PROMOTE;
 import static com.mirth.connect.plugins.gitsync.GitSyncServletInterface.PERMISSION_VIEW;
 import static com.mirth.connect.plugins.gitsync.GitSyncServletInterface.PLUGIN_POINT;
 
@@ -346,7 +347,16 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
                 PERMISSION_MANAGE, GitSyncServletInterface.class, OPERATION_PLUGIN_PROPERTIES_SET),
             new String[] {TaskConstants.SETTINGS_SAVE});
 
-    return new ExtensionPermission[] {viewPermission, managePermission};
+    ExtensionPermission promotePermission =
+        new ExtensionPermission(
+            PLUGIN_POINT,
+            PERMISSION_PROMOTE,
+            "Import from Git into this server, and preview an import.",
+            OperationUtil.getOperationNamesForPermission(
+                PERMISSION_PROMOTE, GitSyncServletInterface.class),
+            new String[0]);
+
+    return new ExtensionPermission[] {viewPermission, managePermission, promotePermission};
   }
 
   // -----------------------------------------------------------------------

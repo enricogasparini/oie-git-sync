@@ -169,23 +169,27 @@ class GitSyncPluginTest {
     class ExtensionPermissions {
 
         @Test
-        void returnsViewAndManagePermissions() {
-            ExtensionPermission[] permissions = plugin.getExtensionPermissions();
-
-            assertEquals(2, permissions.length);
-            // Can't rely on ordering — assert the permission names are there.
-            boolean sawView = false;
-            boolean sawManage = false;
-            for (ExtensionPermission p : permissions) {
-                if (p.getDisplayName().equals(GitSyncServletInterface.PERMISSION_VIEW)) {
-                    sawView = true;
-                }
-                if (p.getDisplayName().equals(GitSyncServletInterface.PERMISSION_MANAGE)) {
-                    sawManage = true;
+        void coverEveryOperationExactlyOnce() {
+            List<String> registered = new ArrayList<>();
+            java.util.Map<String, List<String>> byName = new java.util.TreeMap<>();
+            for (ExtensionPermission p : plugin.getExtensionPermissions()) {
+                registered.addAll(List.of(p.getOperationNames()));
+                byName.put(p.getDisplayName(), List.of(p.getOperationNames()));
+            }
+            List<String> declared = new ArrayList<>(
+                    List.of("getPluginProperties", "setPluginProperties"));
+            for (var method : GitSyncServletInterface.class.getDeclaredMethods()) {
+                var operation = method.getAnnotation(
+                        com.mirth.connect.client.core.api.MirthOperation.class);
+                if (operation != null) {
+                    declared.add(operation.name());
                 }
             }
-            assertTrue(sawView, "Expected a 'View Status' extension permission");
-            assertTrue(sawManage, "Expected a 'Manage Settings' extension permission");
+            java.util.Collections.sort(registered);
+            java.util.Collections.sort(declared);
+            assertEquals(declared, registered);
+            assertEquals(java.util.Set.of("promote", "previewPromotion"),
+                    java.util.Set.copyOf(byName.get(GitSyncServletInterface.PERMISSION_PROMOTE)));
         }
     }
 
