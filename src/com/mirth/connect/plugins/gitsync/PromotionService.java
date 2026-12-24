@@ -53,6 +53,10 @@ class PromotionService {
 
   private static final Logger logger = LogManager.getLogger(PromotionService.class);
 
+  private static final String REVISION_DIFFERS =
+      "the revision number of a changed item differs on the target, which is normal between"
+          + " servers. To replace the target's copy, send overwrite as true";
+
   private final GitRepoManager repoManager;
   private final ArtifactSerializer serializer;
 
@@ -196,7 +200,7 @@ class PromotionService {
               SyncRecord.success(
                   ArtifactType.CHANNEL, Action.REMOVE, channelId, channelId, commit));
         } else {
-          Channel channel = readChannel(channelId);
+          Channel channel = readChannel(channelId, result);
           result.addRecord(
               SyncRecord.success(
                   ArtifactType.CHANNEL, Action.PROMOTE, channelId, channel.getName(), commit));
@@ -302,15 +306,29 @@ class PromotionService {
     }
   }
 
-  private Channel readChannel(String channelId) throws IOException {
+  private Channel readChannel(String channelId, PromotionResult result) throws IOException {
     Path channelXml = channelDir(channelId).resolve("channel.xml");
     if (!Files.isRegularFile(channelXml)) {
       throw new IOException("its folder in Git has no channel.xml");
     }
     Channel channel = serializer.deserializeChannel(channelXml);
-    // The engine's serialiser returns this instead of an error.
+    // The engine's serialiser returns this instead of an error. The engine can store it, and it
+    // works once the server has what it needs.
     if (channel instanceof InvalidChannel) {
-      throw new IOException("channel.xml in Git is not a valid channel");
+      Channel onTarget =
+          ControllerFactory.getFactory().createChannelController().getChannelById(channelId);
+      if (onTarget != null && !(onTarget instanceof InvalidChannel)) {
+        throw new IOException(
+            "channel.xml in Git is not valid on this server, which may lack an extension, and the"
+                + " server already has a working copy of the channel");
+      }
+      result.addWarning(
+          "Channel "
+              + channelId
+              + " ('"
+              + channel.getName()
+              + "') is not valid on this server, which may lack an extension. The import stores it"
+              + " but does not deploy it. Check the server log.");
     }
     return channel;
   }
@@ -329,7 +347,10 @@ class PromotionService {
       throw new IOException("library.xml in Git has the ID of another library");
     }
     Set<String> missing = CodeTemplateContent.listedIds(library);
-    library.setCodeTemplates(CodeTemplateContent.readTemplates(libraryDir(libraryId)));
+    // Older versions left the files of moved and deleted templates behind, so ignore the rest.
+    List<CodeTemplate> templates = CodeTemplateContent.readTemplates(libraryDir(libraryId));
+    templates.removeIf(template -> !missing.contains(template.getId()));
+    library.setCodeTemplates(templates);
     missing.removeAll(CodeTemplateContent.listedIds(library));
     if (!missing.isEmpty()) {
       throw new IOException("Git has no file for its code template " + String.join(", ", missing));
@@ -402,7 +423,7 @@ class PromotionService {
         if (isGone(channelDir(channelId))) {
           removedIds.add(channelId);
         } else {
-          channels.put(channelId, readChannel(channelId));
+          channels.put(channelId, readChannel(channelId, result));
         }
       } catch (Exception e) {
         unreadable = true;
@@ -433,7 +454,9 @@ class PromotionService {
           result.addRecord(
               SyncRecord.success(
                   ArtifactType.CHANNEL, Action.PROMOTE, channelId, channel.getName(), commit));
-          deployChannelIds.add(channelId);
+          if (!(channel instanceof InvalidChannel)) {
+            deployChannelIds.add(channelId);
+          }
         } else {
           String reason = "Skipped: channel is locally modified on the target and overwrite=false";
           result.addRecord(
@@ -478,7 +501,17 @@ class PromotionService {
       PromotionResult result) {
     try {
       Channel existing = channelController.getChannelById(channelId);
-      if (existing != null) {
+      if (existing != null
+          && ControllerFactory.getFactory().createEngineController().isDeployed(channelId)) {
+        // The engine only logs a warning and keeps the channel.
+        result.addWarning(
+            "Channel "
+                + channelId
+                + " ('"
+                + existing.getName()
+                + "') is deployed, so the import did not remove it. Undeploy it and delete it"
+                + " yourself, because later imports do not try again.");
+      } else if (existing != null) {
         channelController.removeChannel(existing, ServerEventContext.SYSTEM_USER_EVENT_CONTEXT);
         result.addRecord(
             SyncRecord.success(
@@ -611,7 +644,7 @@ class PromotionService {
       PromotionResult result) {
     String refusal = null;
     if (saved.isOverrideNeeded()) {
-      refusal = "a library or template differs on the target and overwrite=false";
+      refusal = REVISION_DIFFERS;
     } else if (!saved.isLibrariesSuccess()) {
       refusal = "the engine refused the libraries: " + reason(saved.getLibrariesCause());
     }
@@ -755,7 +788,7 @@ class PromotionService {
       boolean accepted =
           channelController.updateChannelGroups(
               completeGroups, removedGroupIds, request.isOverwrite());
-      String refusal = "a channel group differs on the target and overwrite=false";
+      String refusal = REVISION_DIFFERS;
       if (!accepted) {
         result.addError("Channel groups: imported none, because " + refusal);
       }

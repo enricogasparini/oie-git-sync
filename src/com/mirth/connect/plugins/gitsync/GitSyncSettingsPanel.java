@@ -1084,8 +1084,15 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     syncLogTable.getColumnModel().getColumn(5).setPreferredWidth(200);
   }
 
+  /** Creates a panel of labelled fields, where hidden fields take no space. */
+  static JPanel fieldPanel() {
+    return new JPanel(
+        new MigLayout("insets 8, novisualpadding, hidemode 3, gap 6", "[right][grow,fill]"));
+  }
+
   private void initLayout() {
-    setLayout(new MigLayout("insets 12, novisualpadding, gap 6", "[right][left,grow]", "[]"));
+    setLayout(
+        new MigLayout("insets 12, novisualpadding, hidemode 3, gap 6", "[right][left,grow]", "[]"));
 
     // Status bar
     JPanel statusPanel =
@@ -1121,8 +1128,7 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     add(environmentNameField, "w 200!, wrap para");
 
     // Repository section
-    JPanel repoPanel =
-        new JPanel(new MigLayout("insets 8, novisualpadding, gap 6", "[right][grow,fill]"));
+    JPanel repoPanel = fieldPanel();
     repoPanel.setBackground(UIConstants.BACKGROUND_COLOR);
     repoPanel.setBorder(
         BorderFactory.createTitledBorder(
@@ -1146,8 +1152,7 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     add(repoPanel, "span 2, growx, wrap para");
 
     // Credentials section
-    JPanel credPanel =
-        new JPanel(new MigLayout("insets 8, novisualpadding, gap 6", "[right][grow,fill]"));
+    JPanel credPanel = fieldPanel();
     credPanel.setBackground(UIConstants.BACKGROUND_COLOR);
     credPanel.setBorder(
         BorderFactory.createTitledBorder(
@@ -1166,8 +1171,7 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     add(credPanel, "span 2, growx, wrap para");
 
     // Commit section
-    JPanel commitPanel =
-        new JPanel(new MigLayout("insets 8, novisualpadding, gap 6", "[right][grow,fill]"));
+    JPanel commitPanel = fieldPanel();
     commitPanel.setBackground(UIConstants.BACKGROUND_COLOR);
     commitPanel.setBorder(
         BorderFactory.createTitledBorder(
@@ -1186,7 +1190,7 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
     add(commitPanel, "span 2, growx, wrap para");
 
     // Scope section
-    JPanel scopePanel = new JPanel(new MigLayout("insets 8, novisualpadding, gap 6"));
+    JPanel scopePanel = new JPanel(new MigLayout("insets 8, novisualpadding, hidemode 3, gap 6"));
     scopePanel.setBackground(UIConstants.BACKGROUND_COLOR);
     scopePanel.setBorder(
         BorderFactory.createTitledBorder(

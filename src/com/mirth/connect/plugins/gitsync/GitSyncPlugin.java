@@ -1323,8 +1323,9 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
                     + change.getName()
                     + "', because the plugin could not load it in full: "
                     + e.getMessage()
-                    + ". Nothing was committed. Save the library again and retry, or discard the"
-                    + " pending changes.",
+                    + ". Nothing was committed. Check the server log first: if the server could not"
+                    + " read a template, saving the library again could drop it. Otherwise save the"
+                    + " library again and retry, or discard the pending changes.",
                 e);
         recordFailure(
             ArtifactType.CODE_TEMPLATE_LIBRARY,

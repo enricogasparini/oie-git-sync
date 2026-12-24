@@ -9,6 +9,7 @@ import com.fasterxml.jackson.databind.ObjectWriter;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.mirth.connect.model.Channel;
 import com.mirth.connect.model.ChannelGroup;
+import com.mirth.connect.model.InvalidChannel;
 import com.mirth.connect.model.codetemplates.CodeTemplate;
 import com.mirth.connect.model.codetemplates.CodeTemplateLibrary;
 import com.mirth.connect.model.converters.ObjectXMLSerializer;
@@ -54,9 +55,16 @@ public class ArtifactSerializer {
     Path channelDir = repoPath.resolve("channels").resolve(channelId);
     Files.createDirectories(channelDir);
 
-    Channel clone = channel.clone();
-    clone.clearExportData();
-    String xml = ObjectXMLSerializer.getInstance().serialize(clone);
+    String xml;
+    if (channel instanceof InvalidChannel invalid) {
+      // The engine returns this if it lacks an extension that the channel uses. A clone would lose
+      // everything but the ID and name.
+      xml = invalid.getChannelXml();
+    } else {
+      Channel clone = channel.clone();
+      clone.clearExportData();
+      xml = ObjectXMLSerializer.getInstance().serialize(clone);
+    }
     Files.writeString(channelDir.resolve("channel.xml"), xml, StandardCharsets.UTF_8);
 
     Map<String, Object> metadata = new LinkedHashMap<>();

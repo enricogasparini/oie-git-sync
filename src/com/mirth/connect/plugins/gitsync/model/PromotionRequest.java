@@ -19,8 +19,11 @@ public class PromotionRequest implements Serializable {
   /** Whether to deploy channels after import. */
   private boolean deploy;
 
-  /** Whether to overwrite existing channels that have been modified locally. */
-  private boolean overwrite = true;
+  /**
+   * Whether to replace artefacts whose revision number differs on the target. Null means true: a
+   * REST request that leaves the field out arrives as null, whatever initial value it has here.
+   */
+  private Boolean overwrite;
 
   /** Specific channel IDs to promote. Null means all changed channels. */
   private Set<String> channelIds;
@@ -48,7 +51,7 @@ public class PromotionRequest implements Serializable {
   }
 
   public boolean isOverwrite() {
-    return overwrite;
+    return overwrite == null || overwrite;
   }
 
   public void setOverwrite(boolean overwrite) {

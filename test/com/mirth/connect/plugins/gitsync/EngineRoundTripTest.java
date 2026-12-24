@@ -13,6 +13,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
 import static org.mockito.Mockito.never;
@@ -21,8 +23,11 @@ import static org.mockito.Mockito.when;
 
 import com.mirth.connect.model.Channel;
 import com.mirth.connect.model.ChannelGroup;
+import com.mirth.connect.model.ChannelMetadata;
 import com.mirth.connect.model.Connector;
+import com.mirth.connect.model.Filter;
 import com.mirth.connect.model.ServerEventContext;
+import com.mirth.connect.model.Transformer;
 import com.mirth.connect.model.User;
 import com.mirth.connect.model.codetemplates.CodeTemplate;
 import com.mirth.connect.model.codetemplates.CodeTemplateContextSet;
@@ -36,6 +41,7 @@ import com.mirth.connect.plugins.gitsync.model.SyncRecord;
 import com.mirth.connect.server.controllers.ChannelController;
 import com.mirth.connect.server.controllers.ConfigurationController;
 import com.mirth.connect.server.controllers.ControllerFactory;
+import com.mirth.connect.server.controllers.DefaultChannelController;
 import com.mirth.connect.server.controllers.DefaultCodeTemplateController;
 import com.mirth.connect.server.controllers.ExtensionController;
 import com.mirth.connect.server.util.DatabaseUtil;
@@ -46,6 +52,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.Calendar;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -103,8 +110,17 @@ class EngineRoundTripTest {
         GitSyncPlugin plugin;
         Path clone;
 
+        /** The engine's own channel controller, for the tests that need it. */
+        DefaultChannelController channelController;
+        final Map<String, Object[]> channelRows = new LinkedHashMap<>();
+        final Map<String, Object[]> groupRows = new LinkedHashMap<>();
+        Map<String, ChannelMetadata> channelMetadata = new HashMap<>();
+
         Map<String, Object[]> table(String query) {
-            return query.contains("Library") ? libraries : templates;
+            if (query.startsWith("CodeTemplate.")) {
+                return query.contains("Library") ? libraries : templates;
+            }
+            return query.contains("Group") ? groupRows : channelRows;
         }
     }
 
@@ -143,6 +159,14 @@ class EngineRoundTripTest {
         mocks.add(configuration);
         ConfigurationController config = mock(ConfigurationController.class);
         configuration.when(ConfigurationController::getInstance).thenReturn(config);
+        when(ControllerFactory.getFactory().createConfigurationController()).thenReturn(config);
+        when(config.getChannelMetadata())
+                .thenAnswer(call -> new HashMap<>(current.channelMetadata));
+        doAnswer(call -> {
+            current.channelMetadata = new HashMap<>(call.getArgument(0));
+            return null;
+        }).when(config).setChannelMetadata(any());
+        when(config.getChannelTags()).thenAnswer(call -> new HashSet<>());
 
         MockedStatic<SqlConfig> sql = mockStatic(SqlConfig.class);
         mocks.add(sql);
@@ -260,7 +284,7 @@ class EngineRoundTripTest {
 
         PromotionResult refused = promote(false);
 
-        assertErrorsName("overwrite=false", refused);
+        assertErrorsName("overwrite as true", refused);
         assertTrue(refused.getRecords().stream().noneMatch(SyncRecord::isSuccess));
         assertEquals("{A=[t1:edited_on_target]}", state(target));
         assertEquals(promoted, lastPromoted());
@@ -372,6 +396,124 @@ class EngineRoundTripTest {
         verify(channelController, never()).updateChannelGroups(any(), any(), anyBoolean());
     }
 
+    @Test
+    void aChannelThatNeedsAMissingExtensionIsStoredButNotDeployed() throws Exception {
+        useRealChannelControllers();
+        saveRealChannel("c1", "return 1;");
+        saveRealChannel("c2", "return 2;");
+        merge(snapshot());
+        changeMain(work -> {
+            Path file = work.resolve("channels/c1/channel.xml");
+            Files.writeString(file, needingAnExtension(Files.readString(file)));
+        });
+
+        PromotionResult preview = promote(true, true);
+        use(target);
+        PromotionRequest request = new PromotionRequest();
+        request.setDeploy(true);
+        PromotionResult result = target.plugin.promote(request);
+
+        assertTrue(result.isSuccess(), String.valueOf(result.getErrors()));
+        assertNotNull(lastPromoted());
+        for (PromotionResult shown : List.of(preview, result)) {
+            assertEquals(1, shown.getWarnings().size());
+            assertTrue(shown.getWarnings().get(0).contains("c1"));
+        }
+        assertTrue(((String) target.channelRows.get("c1")[1]).contains("com.example.Missing"));
+        verify(ControllerFactory.getFactory().createEngineController())
+                .deployChannels(eq(Set.of("c2")), any(), any(), any());
+
+        saveRealChannel("c1", "return 3;");
+        merge(snapshot());
+        assertClean(promote(true));
+    }
+
+    @Test
+    void aChannelThatNeedsAMissingExtensionDoesNotReplaceAWorkingOne() throws Exception {
+        useRealChannelControllers();
+        saveRealChannel("c1", "return 1;");
+        merge(snapshot());
+        assertClean(promote(true));
+        Object before = target.channelRows.get("c1")[1];
+        changeMain(work -> {
+            Path file = work.resolve("channels/c1/channel.xml");
+            Files.writeString(file, needingAnExtension(Files.readString(file)));
+        });
+
+        assertErrorsName("c1", promote(true));
+
+        assertEquals(before, target.channelRows.get("c1")[1]);
+    }
+
+    @Test
+    void aRequestWithoutOverwriteReplacesWhatTheTargetHolds() throws Exception {
+        useRealChannelControllers();
+        saveRealGroup("one");
+        save(source, List.of(library("A", "t1")), List.of(template("t1", "one")));
+        merge(snapshot());
+        assertClean(promote(true));
+        for (String value : List.of("two", "three")) {
+            saveRealGroup(value);
+            save(source, List.of(library("A", "t1")), List.of(template("t1", value)));
+        }
+        merge(snapshot());
+
+        PromotionResult refused = promote(false);
+        assertErrorsName("Code templates: imported none, because the revision number", refused);
+        assertErrorsName("Channel groups: imported none, because the revision number", refused);
+        assertErrorsName("overwrite as true", refused);
+
+        use(target);
+        assertClean(target.plugin.promote(XML.deserialize(
+                "<com.mirth.connect.plugins.gitsync.model.PromotionRequest/>",
+                PromotionRequest.class)));
+        assertEquals("{A=[t1:three]}", state(target));
+        assertTrue(((String) target.groupRows.get("g1")[1]).contains("three"));
+    }
+
+    @Test
+    void anImportIgnoresTemplateFilesThatTheLibraryDoesNotList() throws Exception {
+        save(source, List.of(library("A", "t1", "t2", "t4"), library("B", "t3")),
+                List.of(template("t1", "one"), template("t2", "two"), template("t3", "three"),
+                        template("t4", "four")));
+        String first = commit();
+        merge(first);
+        assertClean(promote(true));
+        save(source, List.of(library("A", "t1"), library("B", "t3", "t2")), List.of(), "t4");
+        merge(commit());
+        // Version 1.0.1 left the files of moved and deleted templates behind.
+        changeMain(work -> {
+            for (String id : List.of("t2", "t4")) {
+                String file = "code-templates/A/" + id + ".xml";
+                Files.writeString(work.resolve(file), inGit(first, file));
+            }
+        });
+
+        assertClean(promote(true, true));
+        assertClean(promote(true));
+
+        assertEquals("{A=[t1:one], B=[t2:two, t3:three]}", state(target));
+        assertFalse(target.templates.containsKey("t4"));
+    }
+
+    @Test
+    void aDeployedChannelIsNotRecordedAsRemoved() throws Exception {
+        source.channels.put("c1", channel("c1"));
+        source.channels.put("c2", channel("c2"));
+        target.channels.putAll(source.channels);
+        merge(snapshot());
+        assertClean(promote(true));
+        changeMain(work -> FileUtils.deleteRecursively(work.resolve("channels/c1")));
+        when(ControllerFactory.getFactory().createEngineController().isDeployed("c1"))
+                .thenReturn(true);
+
+        PromotionResult result = promote(true);
+
+        assertTrue(result.isSuccess());
+        assertTrue(result.getWarnings().get(0).contains("name c1"));
+        assertTrue(result.getRecords().isEmpty());
+    }
+
     // -------------------------------------------------------------------
     // Snapshots
     // -------------------------------------------------------------------
@@ -400,6 +542,20 @@ class EngineRoundTripTest {
         List<SyncRecord> log = source.plugin.getSyncLog(4);
         assertEquals(4, log.size());
         assertTrue(log.stream().noneMatch(SyncRecord::isSuccess));
+    }
+
+    @Test
+    void aSnapshotKeepsAChannelWhoseExtensionTheServerLacks() throws Exception {
+        useRealChannelControllers();
+        saveRealChannel("c1", "return 1;");
+        Object[] row = source.channelRows.get("c1");
+        source.channelRows.put("c1",
+                new Object[] {99, needingAnExtension((String) row[1])});
+
+        String xml = inGit(snapshot(), "channels/c1/channel.xml");
+
+        assertTrue(xml.contains("com.example.Missing"), xml);
+        assertTrue(xml.contains("return 1;"), xml);
     }
 
     @Test
@@ -451,6 +607,7 @@ class EngineRoundTripTest {
                 ".gitsync-pending/alice/code-templates/A/t1.xml")).contains("newCode"));
         Exception e = assertThrows(IllegalStateException.class, this::commit);
         assertTrue(e.getMessage().contains("older version"), e.getMessage());
+        assertTrue(e.getMessage().contains("Check the server log first"), e.getMessage());
         assertEquals(1, source.plugin.getPending("alice").size());
 
         source.replica = null;
@@ -525,6 +682,10 @@ class EngineRoundTripTest {
     /** Makes the engine's singletons answer for this server. */
     private void use(Server server) {
         current = server;
+        if (server.channelController != null) {
+            when(ControllerFactory.getFactory().createChannelController())
+                    .thenReturn(server.channelController);
+        }
         when(ControllerFactory.getFactory().createCodeTemplateController())
                 .thenReturn(server.controller);
         Map<String, CodeTemplateServerPlugin> hooks = Map.of("gitsync", server.plugin);
@@ -561,9 +722,7 @@ class EngineRoundTripTest {
             if (row == null) {
                 return null;
             }
-            return query.contains("Library")
-                    ? XML.deserialize((String) row[1], CodeTemplateLibrary.class)
-                    : XML.deserialize((String) row[1], CodeTemplate.class);
+            return XML.deserialize((String) row[1], typeOf(query));
         });
         return sql;
     }
@@ -574,10 +733,57 @@ class EngineRoundTripTest {
 
     private int write(String query, Object parameters) {
         Map<?, ?> values = (Map<?, ?>) parameters;
-        Object item = values.get(query.contains("Library") ? "library" : "codeTemplate");
+        Object item = values.values().stream().filter(typeOf(query)::isInstance)
+                .findFirst().orElseThrow();
         current.table(query).put((String) values.get("id"),
                 new Object[] {values.get("revision"), XML.serialize(item)});
         return 1;
+    }
+
+    private static Class<?> typeOf(String query) {
+        if (query.startsWith("CodeTemplate.")) {
+            return query.contains("Library") ? CodeTemplateLibrary.class : CodeTemplate.class;
+        }
+        return query.contains("Group") ? ChannelGroup.class : Channel.class;
+    }
+
+    private void useRealChannelControllers() throws Exception {
+        for (Server server : List.of(source, target)) {
+            var constructor = DefaultChannelController.class.getDeclaredConstructor();
+            constructor.setAccessible(true);
+            server.channelController = constructor.newInstance();
+        }
+    }
+
+    private void saveRealChannel(String id, String script) throws Exception {
+        use(source);
+        Channel channel = channel(id);
+        channel.getSourceConnector().setName("source");
+        channel.getSourceConnector().setFilter(new Filter());
+        channel.getSourceConnector().setTransformer(new Transformer());
+        channel.setPreprocessingScript(script);
+        ChannelMetadata metadata = new ChannelMetadata();
+        metadata.setLastModified(Calendar.getInstance());
+        channel.getExportData().setMetadata(metadata);
+        assertTrue(source.channelController.updateChannel(channel, ALICE, true, null));
+    }
+
+    private void saveRealGroup(String description) throws Exception {
+        use(source);
+        ChannelGroup group = group("g1");
+        group.setDescription(description);
+        group.setRevision(1);
+        assertTrue(source.channelController.updateChannelGroups(
+                new HashSet<>(Set.of(group)), new HashSet<>(), true));
+    }
+
+    /** Makes a channel use a class that no server in the test has. */
+    private static String needingAnExtension(String channelXml) {
+        String changed = channelXml.replaceFirst("(<sourceConnector[^>]*>)",
+                "$1<properties class=\"com.example.Missing\" version=\"4.5.2\">"
+                        + "<x>1</x></properties>");
+        assertTrue(changed.contains("com.example.Missing"));
+        return changed;
     }
 
     private static Server copyOf(Server server) {
