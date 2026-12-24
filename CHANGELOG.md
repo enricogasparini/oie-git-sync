@@ -29,11 +29,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - When the plugin starts, it encrypts any credential or API key that it
   finds in clear, and moves a token out of the remote URL.
 - The plugin never stores a secret that it cannot encrypt. It refuses the save.
+- If a settings save fails for any reason, the plugin puts the earlier settings
+  back, and keeps running with them.
 - If the server cannot decrypt the stored Git credential, the plugin no longer
   contacts the remote. Before, it tried to sign in with an empty password.
 - The plugin now registers the Promote permission with the engine. Stock OIE does
   not enforce permissions, so this matters only with an extension that does.
-- The clone no longer contains symbolic links.
+- The plugin no longer checks out symbolic links from the repository. Links that
+  you made in the clone yourself stay.
 - The promotion endpoints now refuse requests if the server cannot decrypt the
   configured API key.
 - The security policy said that OIE encrypts the passwords in channels. It does

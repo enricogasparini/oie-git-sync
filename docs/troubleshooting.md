@@ -17,7 +17,8 @@ Find the message or state you see in the first column. The messages come from Gi
 | `cannot read the stored Git credential` | The server cannot decrypt the credential, usually because someone restored the settings from another server or replaced the keystore. The plugin does not contact the remote until you enter the credential again in **Settings > Git Sync** and save |
 | `encryption is not ready` or `could not encrypt the secret` | The plugin did not store the secret. Wait until OIE has started, or fix the encryption error in the server log, then save again |
 | `The Git Sync settings were not saved` | The plugin kept the earlier settings. The rest of the message gives the reason |
-| `could not be stored` | The database refused the settings. Fix that and save again. The database may hold a credential or API key from that save in clear, so then change it |
+| `could not be stored` | The database refused the settings, or did not return what the plugin saved. The earlier settings still apply. Check the server log and the database, then save again |
+| `the database may still hold them` | The save failed, and so did putting the earlier settings back. Fix the database and save again. Then change any credential or API key that the save contained |
 | `The engine held ... in clear` in the server log | The plugin has encrypted the stored value, but [change the secret](upgrading.md#change-your-secrets), because the event log may still have it |
 | `Removed the stored secrets that are in clear` in the server log | The plugin could not encrypt them when it started. Enter the credential and [set the API key](reference.md#set-the-credential-and-the-api-key) again. Until then, promotions that need the key get a 403 |
 | `Take the user name, token or password out of the remote URL` | Enter them in **Username** and **Password / Token** instead |

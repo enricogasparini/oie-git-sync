@@ -89,3 +89,14 @@ A complete file also has a `<name>` and a `<properties>` element. That includes 
 ## Files left behind by earlier versions
 
 Versions up to 1.0.1 left the old file in Git when someone moved a template to another library or deleted it. The new version ignores a template file that `library.xml` does not list, so these files do no harm. A snapshot removes them, because it replaces the folder of every library.
+
+## Go back to version 1.0.1
+
+Go back only if you must, because version 1.0.1 has the faults that this guide starts with. It can read the settings, the encrypted secrets and the local clone of the new version.
+
+1. Commit or discard all pending changes, then install version 1.0.1 and restart OIE.
+2. If you change anything in the settings panel, do it now. Each save there clears the API key and every other setting that the panel does not show.
+3. After the last save in the panel, set the API key again through the extension properties API. Check that a promotion without the key gets a 403.
+4. Do not commit code template libraries from version 1.0.1. Use **Snapshot to Git** instead.
+
+When you upgrade again, [change your secrets](#change-your-secrets) once more.
