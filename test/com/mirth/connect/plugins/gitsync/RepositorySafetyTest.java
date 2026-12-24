@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -38,6 +39,7 @@ import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 /** Checks that a fault in or around the clone never loses a change or reports a false success. */
@@ -171,6 +173,77 @@ class RepositorySafetyTest {
                     committer.getName() + " <" + committer.getEmailAddress() + ">");
             assertEquals("Alice", commit.getAuthorIdent().getName());
         }
+    }
+
+    // --- Repositories and branches that the plugin cannot build on ---
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void fillsARepositoryThatHasNoCommits(boolean withRemote) throws Exception {
+        Path empty = root.resolve("empty");
+        Git.init().setBare(true).setDirectory(empty.toFile()).call().close();
+        manager.init(withRemote ? empty.toUri().toString() : null);
+        assertTrue(manager.getUnpushedBranches().isEmpty());
+
+        String first = commit("gitsync/fullsync/today", "channels/a.xml");
+        String second = commit("gitsync/fullsync/today", "channels/b.xml");
+
+        try (Git git = Git.open((withRemote ? empty : clone).toFile());
+                RevWalk walk = new RevWalk(git.getRepository())) {
+            var repo = git.getRepository();
+            assertEquals(second, repo.resolve("refs/heads/gitsync/fullsync/today").getName());
+            assertEquals(first, walk.parseCommit(repo.resolve(second)).getParent(0).getName());
+            // A pull request needs a base branch that shares history with the new one.
+            RevCommit base = walk.parseCommit(repo.resolve("refs/heads/main"));
+            assertEquals(base, walk.parseCommit(repo.resolve(first)).getParent(0));
+            assertEquals(0, base.getParentCount());
+            assertEquals(org.eclipse.jgit.lib.Constants.EMPTY_TREE_ID, base.getTree().getId());
+        }
+    }
+
+    @Test
+    void doesNotStartABaseBranchThatItCouldNotPush() throws Exception {
+        Path empty = root.resolve("empty");
+        Git.init().setBare(true).setDirectory(empty.toFile()).call().close();
+        manager.setPushEnabled(false);
+        manager.init(empty.toUri().toString());
+        IOException refusal = assertThrows(IOException.class,
+                () -> commit(BRANCH, "channels/a.xml"));
+        assertTrue(refusal.getMessage().contains("has no commits"), refusal.getMessage());
+        manager.setPushEnabled(true);
+        assertNotNull(commit(BRANCH, "channels/a.xml"));
+    }
+
+    @Test
+    void doesNotStartABaseBranchIfTheRemoteHasOtherBranches() throws Exception {
+        manager.init(url);
+        manager.setBranch("mian");
+        assertThrows(IOException.class, () -> commit(BRANCH, "channels/a.xml"));
+        assertNull(remote("refs/heads/mian"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "true, work/alice, work", "true, work, work/alice",
+        "false, work/alice, work", "false, work, work/alice"})
+    void saysWhichBranchBlocksTheNameOfAnother(boolean onRemote, String existing, String wanted)
+            throws Exception {
+        if (onRemote) {
+            pushFromOutside("HEAD:refs/heads/" + existing);
+            manager.init(url);
+        } else {
+            manager.setPushEnabled(false);
+            manager.init(url);
+            commit(existing, "channels/a.xml");
+            manager.setPushEnabled(true);
+        }
+        IOException refusal = assertThrows(IOException.class,
+                () -> commit(wanted, "channels/b.xml"));
+        for (String part : List.of("'" + existing + "'", "'" + wanted + "'",
+                onRemote ? "on the remote" : clone.toString(), "stay pending")) {
+            assertTrue(refusal.getMessage().contains(part), refusal.getMessage());
+        }
+        assertNull(remote("refs/heads/" + wanted));
     }
 
     // --- A Git host that does not answer ---
@@ -318,7 +391,9 @@ class RepositorySafetyTest {
     @Test
     void aResetWithNoRemoteKeepsTheOnlyCopy() throws Exception {
         manager.init(null);
-        assertThrows(IOException.class, () -> manager.resetLocalRepo(null));
+        IOException refusal =
+                assertThrows(IOException.class, () -> manager.resetLocalRepo(null));
+        assertTrue(refusal.getMessage().contains("only copy"), refusal.getMessage());
         assertTrue(Files.exists(clone.resolve(".git")));
     }
 

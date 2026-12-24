@@ -36,6 +36,7 @@ import org.eclipse.jgit.errors.MissingObjectException;
 import org.eclipse.jgit.lib.FileMode;
 import org.eclipse.jgit.lib.ObjectId;
 import org.eclipse.jgit.lib.ObjectReader;
+import org.eclipse.jgit.lib.PersonIdent;
 import org.eclipse.jgit.lib.Ref;
 import org.eclipse.jgit.lib.RefUpdate;
 import org.eclipse.jgit.lib.Repository;
@@ -320,6 +321,10 @@ public class GitRepoManager {
       String commitAuthorName,
       String commitAuthorEmail)
       throws GitAPIException, IOException {
+    if (Branches.none(git.getRepository(), remoteName)) {
+      startBaseBranch();
+    }
+
     // Step 2: checkout base branch and reset to origin/<base>
     checkoutBaseBranch();
 
@@ -428,6 +433,26 @@ public class GitRepoManager {
       }
     }
     return hash;
+  }
+
+  /**
+   * Gives a repository without commits an empty first one on the base branch, so that the target
+   * branch has something to build on and to merge into. The remote gets it first, so that a failed
+   * push leaves nothing behind.
+   */
+  private void startBaseBranch() throws GitAPIException, IOException {
+    if (hasRemote() && !pushEnabled) {
+      throw new IOException(
+          "The remote has no commits. Turn push on, or add a first commit to branch '"
+              + branch
+              + "' there");
+    }
+    Repository repo = git.getRepository();
+    ObjectId first = Branches.writeEmptyCommit(repo, new PersonIdent(authorName, authorEmail));
+    if (hasRemote()) {
+      pushBranch(branch, first);
+    }
+    Branches.create(repo, branch, first);
   }
 
   /**
@@ -586,14 +611,8 @@ public class GitRepoManager {
     return baseRef.getObjectId();
   }
 
-  /** Returns true if {@code commit} is {@code tip} or one of its ancestors. */
   private boolean contains(ObjectId tip, ObjectId commit) throws IOException {
-    if (tip.equals(commit)) {
-      return true;
-    }
-    try (RevWalk walk = new RevWalk(git.getRepository())) {
-      return walk.isMergedInto(walk.parseCommit(commit), walk.parseCommit(tip));
-    }
+    return Branches.contains(git.getRepository(), tip, commit);
   }
 
   private void checkoutBaseBranch() throws GitAPIException, IOException {
@@ -670,6 +689,7 @@ public class GitRepoManager {
    */
   private ObjectId checkoutOrCreateBranch(String branchName) throws GitAPIException, IOException {
     Repository repo = git.getRepository();
+    Branches.requireNameFree(repo, remoteName, branchName);
     Ref localRef = repo.exactRef("refs/heads/" + branchName);
     ObjectId local = localRef == null ? null : localRef.getObjectId();
 
@@ -771,11 +791,10 @@ public class GitRepoManager {
         requireAccepted(
             git.push()
                 .setRemote(remoteName)
-                .add("refs/heads/" + branchName)
+                .add(tip.getName() + ":refs/heads/" + branchName)
                 .setCredentialsProvider(credentialsProvider)
                 .setTimeout(remoteTimeoutSeconds)
-                .call(),
-            tip);
+                .call());
         logger.debug("Push of {} succeeded on attempt {}", branchName, attempt);
         return;
       } catch (GitAPIException e) {
@@ -800,11 +819,10 @@ public class GitRepoManager {
   }
 
   /**
-   * Throws unless the remote confirmed that the branch is now at the given commit. JGit reports a
-   * rejected ref only in the result, not as an exception.
+   * Throws unless the remote confirmed the push. JGit reports a rejected ref only in the result,
+   * not as an exception.
    */
-  private static void requireAccepted(Iterable<PushResult> results, ObjectId tip)
-      throws TransportException {
+  private static void requireAccepted(Iterable<PushResult> results) throws TransportException {
     boolean confirmed = false;
     for (PushResult result : results) {
       for (RemoteRefUpdate update : result.getRemoteUpdates()) {
@@ -813,10 +831,6 @@ public class GitRepoManager {
           String detail = update.getMessage() == null ? "" : ": " + update.getMessage();
           throw new TransportException(
               "Remote did not accept " + update.getRemoteName() + " (" + status + ")" + detail);
-        }
-        if (!tip.equals(update.getNewObjectId())) {
-          throw new TransportException(
-              "The push of " + update.getRemoteName() + " did not carry commit " + tip.getName());
         }
         confirmed = true;
       }
@@ -1454,7 +1468,7 @@ public class GitRepoManager {
         // commits look as if the new remote had held them. Delete them before saving the URL, so
         // that a stop in between repeats this at the next start.
         if (!sanitiseUrl(remoteUrl).equals(sanitiseUrl(existingUrl))) {
-          deleteTrackingBranches();
+          Branches.deleteTracking(git.getRepository(), remoteName);
         }
         config.setString("remote", remoteName, "url", remoteUrl);
         config.save();
@@ -1463,23 +1477,6 @@ public class GitRepoManager {
     } else {
       git.remoteAdd().setName(remoteName).setUri(new URIish(remoteUrl)).call();
       logger.info("Added remote '{}'", remoteName);
-    }
-  }
-
-  private void deleteTrackingBranches() throws IOException {
-    Repository repo = git.getRepository();
-    String prefix = "refs/remotes/" + remoteName + "/";
-    for (Ref stale : repo.getRefDatabase().getRefsByPrefix(prefix)) {
-      RefUpdate delete = repo.updateRef(stale.getName(), true);
-      delete.setForceUpdate(true);
-      RefUpdate.Result result = delete.delete();
-      if (repo.exactRef(stale.getName()) != null) {
-        throw new IOException(
-            "Could not change the remote URL, because deleting "
-                + stale.getName()
-                + " returned "
-                + result);
-      }
     }
   }
 }
