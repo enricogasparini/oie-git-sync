@@ -17,8 +17,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   configured API key.
 
 ### Changed
-- A snapshot stops with an error if the server cannot load its code templates, or
-  holds one without code.
+- A snapshot stops with an error that names each artefact it could not export,
+  and commits nothing. Before, it left the artefact out, so the next import
+  deleted it from the target.
+- A commit stops, and keeps the pending change, if the pending copy of a channel
+  is missing or incomplete. Before, the plugin cleared the change. Save the
+  channel again, or discard your pending changes.
+- An import with `overwrite` off now fails if the target has a different revision
+  of a changed library, template or channel group. Before, it reported success
+  without importing them.
+- An import fails if it cannot merge the configuration map. Before, it only gave
+  a warning.
 - The plugin refuses to commit to the base branch if push is off and the clone
   has a remote, because it would lose the commit.
 - An import stops with an error if the configured base branch does not exist.
@@ -37,6 +46,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeps the earlier pending copy. It refuses to commit a library with code
   missing, and first reloads any pending copy that an earlier version left
   without code.
+- Before a commit, the plugin loads every pending library from the engine again,
+  and stops if the engine returns an older version than the one saved. This can
+  happen with a read-only database replica that lags behind.
+- An import no longer deletes a template that moved to another library.
+- An import that the engine refuses, in full or in part, now fails, so the next
+  import tries it again. Before, the plugin reported success and skipped the
+  change from then on.
+- If the plugin cannot read a library or channel group in Git, it imports and
+  removes none of that type. If it cannot read a channel, it removes no channels.
+  A folder with a file missing no longer counts as deleted.
+- An import no longer drops a template from its library if the target cannot read
+  that template.
+- The import preview in the console now shows errors and warnings.
 - An import skips a template file that has no code, shows a warning, and leaves
   the template on the target as it is.
 - If a push fails, or the remote rejects it, the plugin now reports the failure,
@@ -52,8 +74,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   longer stays behind. It could publish old history from the base branch or from
   a remote that you have since replaced.
 - Committing a code template library or channel now replaces its whole folder in
-  Git, so a template deleted from the library goes from Git too. If the pending
-  copy is missing or incomplete, the folder stays as it is.
+  Git, so a template deleted from the library goes from Git too.
 - In a clone with no remote, an import pinned to an older commit no longer drops
   later commits from the base branch.
 - If the plugin stops while changing the remote URL, it finishes the change at
