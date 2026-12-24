@@ -1,22 +1,62 @@
 ---
 type: how-to
-audience: OIE administrators upgrading the plugin from version 1.0.1 or earlier, who need to check and repair code templates in Git
+audience: OIE administrators upgrading the plugin from version 1.0.1 or earlier, who need to change their secrets and repair code templates in Git
 ---
 
 # Upgrade from version 1.0.1 or earlier
 
-Versions up to 1.0.1 could commit the templates of a code template library to Git **without their code**. Importing such a file then removed the code from the target Open Integration Engine (OIE) server. Upgrade every server, then check your Git repository.
+Versions up to 1.0.1 of the plugin for the Open Integration Engine (OIE) had two faults that an upgrade alone does not put right:
 
-Only **Commit to Git** caused this. Files that **Snapshot to Git** wrote are complete.
+- They let the engine record the Git password or token and the API key **in clear**. Upgrade every server, then [change these secrets](#change-your-secrets).
+- They could commit the templates of a code template library to Git **without their code**. Importing such a file then removed the code from the target server. [Check your files in Git](#check-your-files-in-git) before you import anything.
 
 ## Upgrade the plugin
 
 1. Install the new version on each OIE server, as in [Installation](../README.md#installation).
 2. Do not import on any server until you have checked Git. The new version skips a template without code, but an older one removes the code from the target.
 
+3. If a script changes the settings, check it against [the new rules](#check-scripts-that-change-settings).
+
 You can keep your pending changes. The new version loads each pending library from OIE again before it commits, and refuses the commit if any code is missing.
 
+## Change your secrets
+
+Do this after the upgrade, for each server that has ever had a Git password, token or API key saved:
+
+1. Create a new token or password at your Git host, and revoke the old one.
+2. In **Settings > Git Sync**, enter the new one and save.
+3. If the server uses an API key, [set a new one](reference.md#set-the-credential-and-the-api-key), and update every pipeline that sends it.
+4. If a remote URL has ever contained a token, treat that token in the same way.
+
+The new version encrypts any of these that it finds stored in clear when it starts. It also moves a token out of the remote URL. **It cannot clean up older records**, so these may still hold the old values:
+
+| Record | What to do |
+|---|---|
+| The engine's event log, as `Set plugin properties` events | Delete the events or restrict who can read them, following your retention rules |
+| Exports of the event log, and copies sent to a monitoring system | The same |
+| Database backups, and backups of the server configuration | Restrict access, and let them expire. If you restore one, restart OIE so that the plugin encrypts what it holds |
+| The server log, if the remote URL contained a token | The same |
+
+Once you revoke the old values, those copies no longer give access.
+
+## Check your channels for passwords
+
+Earlier documents said that OIE encrypts the passwords in channels. **It does not**, so a password typed into a connector is in Git in clear. Change each such password, then [move it to the configuration map](../SECURITY.md#passwords-in-channels).
+
+## Check scripts that change settings
+
+| Before | Now |
+|---|---|
+| A property that a save left out returned to its default | It keeps its value. Send it empty to clear it |
+| An empty `credentialPassword` kept the stored credential | It clears the credential. Leave the property out to keep it |
+| Saving the panel removed the API key | The key stays, so console imports now ask for it |
+| A script could set a secret with the other properties | It still can, but the event log records the value. Use [the separate operations](reference.md#set-the-credential-and-the-api-key) |
+
+If you use an access-control extension, the plugin now registers the Promote permission. Give it to the accounts that promote, and check that they can still do so.
+
 ## Check your files in Git
+
+Only **Commit to Git** left code out. Files that **Snapshot to Git** wrote are complete.
 
 Run this in a clone of the channel repository, with your base branch in place of `main`:
 

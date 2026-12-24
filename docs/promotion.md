@@ -21,7 +21,7 @@ If the target cannot read a changed channel, library or group from Git, it remov
 
 - Set up the target with the same remote URL, base branch and credentials as the source, as in [Set up a node](using-git-sync.md#set-up-a-node).
 - Create an OIE user for the pipeline. See [Permissions](reference.md#permissions) for what limits that user.
-- Decide whether to set an [API key](reference.md#properties-the-panel-does-not-show) on the target as a second check. Callers must then send the key as well as the login.
+- Decide whether to set an [API key](reference.md#set-the-credential-and-the-api-key) on the target as a second check. Callers must then send the key as well as the login, and the console asks for it before an import.
 
 ## Preview the change
 

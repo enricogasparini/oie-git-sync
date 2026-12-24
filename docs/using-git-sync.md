@@ -20,6 +20,8 @@ This guide covers the work you do in the admin console of the Open Integration E
 
 ## Set up a node
 
+**First take any password out of your channels**, because the plugin sends channels to Git as they are. See [Passwords in channels](../SECURITY.md#passwords-in-channels).
+
 In the admin console, go to **Settings > Git Sync**, enter the settings for the environment and save. A node is one OIE server.
 
 ### A development node, which pushes to Git
@@ -30,7 +32,7 @@ In the admin console, go to **Settings > Git Sync**, enter the settings for the 
 | Node Role | `CONTRIBUTOR` |
 | Environment Name | `dev` |
 | Local Repo Path | `/opt/oie/appdata/git-sync-repo` (or leave as default) |
-| Remote URL | `https://github.com/your-org/oie-channels.git` |
+| Remote URL | `https://github.com/your-org/oie-channels.git`, without a user name or token |
 | Base Branch | `main` |
 | Branch Pattern | `gitsync/{username}/{date}`. If you have several servers, see [Share a branch between servers](#share-a-branch-between-servers) |
 | Push to remote after each commit | Ticked |
@@ -120,7 +122,7 @@ A snapshot also removes from that branch any channel, library, group or script t
 
 ## Import from Git
 
-1. Click **Import from Git**. The plugin fetches the base branch and lists what would change.
+1. Click **Import from Git**. If the server has an API key, enter it. The plugin fetches the base branch and lists what would change.
 2. Review the preview. `REMOVE` means that Git no longer has the artefact, so the import deletes it from this node. It leaves a deployed channel in place and gives a warning. `DEPLOY` means that an earlier import saved the channel, and that it only waits for deployment. Any errors and warnings appear below the list.
 3. Tick **Deploy channels after import** if you want the plugin to deploy them. If any part of the import fails, it deploys none of them. Fix the errors and import again with the box ticked, which deploys them all.
 4. Click **Apply**. The import overwrites any local edits to the listed items, except those marked `DEPLOY`. It skips any code template that has no code in Git.
@@ -146,7 +148,7 @@ The plugin reads the file when it starts, so save the settings or restart OIE af
 
 Set `driftBranchPattern`, such as `prod-drift/{date}`, to audit edits made directly on a production node. **Commit to Git** then sends changes to that branch instead of the user's feature branch. The setting is off when empty.
 
-Set it [through the properties API](reference.md#properties-the-panel-does-not-show), because the panel does not show it. **Saving the settings panel clears it**, and production edits then go to user feature branches without warning. Set it again after each save.
+Set it [through the properties API](reference.md#properties-the-panel-does-not-show), because the panel does not show it. Saving the settings panel does not change it.
 
 The node role must be `BOTH` or `CONTRIBUTOR`, because a `RECEIVER` node records no edits. If you turn push off, the [commits stay in the local clone](../SECURITY.md#audit-commits-with-push-off).
 

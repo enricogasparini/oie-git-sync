@@ -33,7 +33,7 @@ A **sole developer** writes and maintains this plugin, and publishes it mainly f
 | [Promote from a pipeline](docs/promotion.md) | Import approved changes from GitHub Actions or Azure DevOps |
 | [Troubleshooting](docs/troubleshooting.md) | Find the cause of an error message and fix it |
 | [Reference](docs/reference.md) | Look up a setting, node role, permission, endpoint or file in the Git repository |
-| [Upgrade from 1.0.1 or earlier](docs/upgrading.md) | Upgrade the plugin, then check and repair code templates in Git |
+| [Upgrade from 1.0.1 or earlier](docs/upgrading.md) | Upgrade the plugin, change your secrets, then check and repair code templates in Git |
 | [Security policy](SECURITY.md) | Report a vulnerability, or harden a deployment |
 | [Contributing](CONTRIBUTING.md) | Build and test the plugin from source |
 | [Local testing](docs/local-testing.md) | Test a build against a local OIE container |
@@ -43,7 +43,7 @@ A **sole developer** writes and maintains this plugin, and publishes it mainly f
 
 ## Installation
 
-**If you run version 1.0.1 or earlier, read [the upgrade guide](docs/upgrading.md) first**, because those versions could commit code templates without their code.
+**If you run version 1.0.1 or earlier, read [the upgrade guide](docs/upgrading.md) first.** You must change the Git credential and the API key, and check your code templates in Git.
 
 You need OIE 4.5.2 or later and Java 17 or later. To build the ZIP yourself, see [Building from source](CONTRIBUTING.md#building-from-source).
 
@@ -87,14 +87,15 @@ An import never adds to the pending changes, which prevents circular commits.
 
 ![Git Sync settings panel in the OIE admin console](docs/images/git-sync-settings.png)
 
-*The Git Sync settings tab on a contributor node. The Password / Token field is intentionally blank. The plugin encrypts the stored credential and the console never shows it, so blank means "keep the existing token".*
+*The Git Sync settings tab on a contributor node. The Password / Token field is intentionally blank. The plugin encrypts the stored credential and the console never shows it, so blank means "keep the existing token". A tick box removes it.*
 
 ## Known Limitations
 
 | Limit | What it means for you |
 |---|---|
 | Some changes need a snapshot | OIE gives plugins no signal when someone saves global scripts, channel groups or the configuration map. The plugin exports those only through **Snapshot to Git**, and never lists them as pending changes |
-| Saving the panel clears hidden settings | The panel does not show [some properties](docs/reference.md#properties-the-panel-does-not-show), including the promotion API key. Saving the panel removes them, but keeps the record of past imports |
+| Passwords in channels go to Git | OIE does not encrypt connector passwords, and neither does the plugin. [Keep them out of your channels](SECURITY.md#passwords-in-channels) |
+| No permissions in stock OIE | Without an access-control extension, every logged-in user can use every part of the plugin. See [Permissions](docs/reference.md#permissions) |
 | Commits made with push off exist only in the local clone | See [when commits reach the remote](docs/using-git-sync.md#when-commits-reach-the-remote). **Reset Local Repo** deletes them |
 | Channel edits from different servers do not combine | See [Share a branch between servers](docs/using-git-sync.md#share-a-branch-between-servers) before you point more than one contributor node at the same repository |
 | Single node only | OIE does not currently support clustering. If it did, the plugin would need a designated sync primary or distributed locking. Imports support only [one server for each database](docs/reference.md#use-one-server-for-each-database) |

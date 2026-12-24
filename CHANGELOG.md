@@ -16,12 +16,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The settings panel and the `/status` endpoint now report commits in the local
   clone that never reached the remote, with the name and commit count of each
   branch. Turning push on also shows the warning and writes it to the server log.
+- The settings panel can remove the stored Git credential.
+- `/credential` and `/apiKey` set the two secrets, and `/credential/_clear` and
+  `/apiKey/_clear` remove them.
 
 ### Security
+- **Change your Git credential and API key after you upgrade.** Earlier versions
+  let the engine record them in clear in its event log. The [upgrade
+  guide](docs/upgrading.md#change-your-secrets) says which records may hold them.
+- The panel now sends the Git credential through an operation of its own, which
+  the engine records without the value. The API key has one too.
+- When the plugin starts, it encrypts any credential or API key that it
+  finds in clear, and moves a token out of the remote URL.
+- The plugin never stores a secret that it cannot encrypt. It refuses the save.
+- If the server cannot decrypt the stored Git credential, the plugin no longer
+  contacts the remote. Before, it tried to sign in with an empty password.
+- The plugin now registers the Promote permission with the engine. Stock OIE does
+  not enforce permissions, so this matters only with an extension that does.
+- The clone no longer contains symbolic links.
 - The promotion endpoints now refuse requests if the server cannot decrypt the
   configured API key.
+- The security policy said that OIE encrypts the passwords in channels. It does
+  not. [Passwords in channels](SECURITY.md#passwords-in-channels) says what to do.
 
 ### Changed
+- A settings save now keeps every property that it leaves out, including the API
+  key and the drift branch pattern. It clears one
+  that is present but empty, including `credentialPassword`.
+- **Import from Git** and **Restore from Main** ask for the API key if the server
+  has one.
+- A commit or discard for another user now records who asked for it.
 - An import with `overwrite` set to false now keeps a channel that may have local
   edits, and reports an error so that a later import tries again. Before, it
   replaced or removed the channel. The default is still true.
