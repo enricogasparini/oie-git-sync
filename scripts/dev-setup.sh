@@ -330,12 +330,17 @@ if [[ "${SKIP_JVM_PIN:-}" != "1" ]]; then
     echo "    WARN: no local Zulu 17 JDK found. Install one and re-run (e.g.:"
     echo "          sdk install java 17.0.18.fx-zulu), or set SKIP_JVM_PIN=1 to skip."
   else
+    ZULU_VERSION=$("$ZULU_HOME/bin/java" -version 2>&1 | sed -n '1s/.*"\(.*\)".*/\1/p')
     mkdir -p "$(dirname "$OWS_CACHE_FILE")"
+    if [[ -f "$OWS_CACHE_FILE" && ! -f "$OWS_CACHE_FILE.bak" ]]; then
+      cp "$OWS_CACHE_FILE" "$OWS_CACHE_FILE.bak"
+      echo "    Kept your earlier OpenWebStart settings in $OWS_CACHE_FILE.bak"
+    fi
     cat > "$OWS_CACHE_FILE" <<EOF
 {
   "runtimes": [
     {
-      "version": "17.0.18",
+      "version": "$ZULU_VERSION",
       "vendor": "Azul Systems, Inc.",
       "javaHome": "file://$ZULU_HOME/",
       "active": true,
