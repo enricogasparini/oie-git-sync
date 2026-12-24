@@ -39,7 +39,7 @@ curl -X POST https://prod-oie:8443/api/extensions/gitsync/promote/preview \
 
 **Check `<errors>` as well as the records**, because a preview can also return `<success>false</success>`. It reports each changed file that the target cannot read from Git.
 
-The `<warnings>` element names two kinds of problem, and neither makes a promotion fail:
+The `<warnings>` element can name these problems, and neither makes a promotion fail:
 
 - **A code template that has no code in Git.** The promotion skips it and leaves any copy on the target as it is. Before you promote again, [repair the files in Git](upgrading.md#repair-git-and-the-targets).
 - **A channel that is not valid on the target**, usually because the target lacks an extension. The promotion stores the channel but does not deploy it. If the target already has a working copy, this is an error instead.
@@ -83,7 +83,9 @@ After any other error, fix the cause with the help of [Troubleshooting](troubles
 
 You can fix such a channel on the target. The next run keeps your fix, unless Git has a newer version of the channel.
 
-A promotion with `channelIds` leaves the other unfinished channels waiting, and a warning names them. They wait until you promote without `channelIds`.
+A promotion with `channelIds` leaves the other changed and unfinished channels waiting, and a warning names them. They wait until you promote without `channelIds`.
+
+If the promotion changed a code template library, a warning can name deployed channels that still run the old code. [Deploy those channels again](reference.md#when-a-code-template-changes) when it suits you, because the promotion does not.
 
 ## Example: GitHub Actions
 

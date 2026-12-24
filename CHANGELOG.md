@@ -28,6 +28,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The response of an import now lists those channels in `keptChannelIds`. They do
   not stop the import of the other channels, or their deployment. A warning names
   any deployed channel that depends on a kept one.
+- Saving the settings no longer clears `lastPromotedCommit`, or the list of what
+  imports left unfinished. If the repository changes to one with another history,
+  the next import covers everything in it, removes nothing and gives a warning.
+- An import with `channelIds` now remembers the changed channels that it left out,
+  and names them in a warning. Before, later imports skipped those changes.
+- An import that changes a code template library now names the deployed channels
+  that still run the old code. It does not deploy them again.
+- An import now warns if it keeps a channel that differs from Git, if it skips a
+  file whose name is not a valid ID, and if a disabled channel no longer runs
+  because of it. It also warns if the server did not store the import's record.
 - An import in which anything fails now deploys no channel, and a warning says so.
   Before, it deployed the channels that had imported. To deploy them, fix the
   errors and run the same import again.
@@ -78,6 +88,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and stops if the engine returns an older version than the one saved. This can
   happen with a read-only database replica that lags behind.
 - An import no longer deletes a template that moved to another library.
+- An import now refuses a channel or code template file that holds the ID of
+  another one. Before, it could replace that other channel or template.
 - A snapshot now keeps the whole of a channel whose extension the server lacks.
   Before, it wrote the channel without its scripts and connector settings, and
   the next import could overwrite a good copy.
