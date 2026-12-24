@@ -139,7 +139,7 @@ Every endpoint is under `/api/extensions/gitsync/` and needs an OIE login.
 
 | Method | Path | Permission | Description |
 |---|---|---|---|
-| GET | `/status` | View Status | Node role, pending count across all users, last commit, error count, recent records and `unpushedBranches`: the name and commit count of each [branch with commits that never reached the remote](using-git-sync.md#find-commits-that-were-never-pushed). While a clone runs, `cloning` is `true` and the branch details do not change |
+| GET | `/status` | View Status | Node role, pending count across all users (without any user whose list the plugin cannot use), last commit, error count, recent records and `unpushedBranches`: the name and commit count of each [branch with commits that never reached the remote](using-git-sync.md#find-commits-that-were-never-pushed). While a clone runs, `cloning` is `true` and the branch details do not change |
 | GET | `/pending?username=X` | View Status | Pending changes for one user (current user if omitted) |
 | POST | `/pending/commit?username=X&message=Y` | Manage Settings | Commits the user's pending changes to their feature branch |
 | POST | `/pending/discard?username=X` | Manage Settings | Discards the user's pending changes |
@@ -314,7 +314,7 @@ config-map/
   config-map-template.json   # Keys and comments only (values deliberately excluded)
 ```
 
-The local clone also has a `.gitsync-pending/` directory, which holds each user's pending changes until they commit.
+The local clone also has a `.gitsync-pending/` directory, which holds each user's pending changes until they commit. Each user's folder has a `manifest.json` that lists the changes, and a copy of each channel and library.
 
 | Design choice | Reason |
 |---|---|

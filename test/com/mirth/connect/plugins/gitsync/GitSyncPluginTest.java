@@ -41,6 +41,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Properties;
 import java.util.function.Consumer;
 
@@ -558,6 +559,7 @@ class GitSyncPluginTest {
 
             try (var factory = mockStatic(ControllerFactory.class,
                             org.mockito.Mockito.RETURNS_DEEP_STUBS);
+                    var database = EngineDatabase.listing(Map.of("ch-1", 1));
                     Git bare = Git.open(bareRepo.toFile())) {
                 // A branch called "work" stops the remote from creating "work/alice".
                 bare.branchCreate().setName("work").call();
@@ -658,6 +660,7 @@ class GitSyncPluginTest {
             startWithRemote();
             try (var factory = mockStatic(ControllerFactory.class,
                             org.mockito.Mockito.RETURNS_DEEP_STUBS);
+                    var database = EngineDatabase.listing(Map.of("ch-1", 1));
                     Git bare = Git.open(bareRepo.toFile())) {
                 saveChannel("channel.xml");
                 plugin.commitPending("alice", "Edit", "bob\nCommitted-by: eve");
@@ -676,7 +679,8 @@ class GitSyncPluginTest {
         void channelFolderIsReplacedAsAWhole() throws Exception {
             startWithRemote();
             try (var factory = mockStatic(ControllerFactory.class,
-                    org.mockito.Mockito.RETURNS_DEEP_STUBS)) {
+                            org.mockito.Mockito.RETURNS_DEEP_STUBS);
+                    var database = EngineDatabase.listing(Map.of("ch-1", 1))) {
                 saveChannel("channel.xml", "old-extra.txt");
                 plugin.commitPending("alice", "Two files");
                 saveChannel("channel.xml");
@@ -693,7 +697,8 @@ class GitSyncPluginTest {
         void missingOrIncompletePendingCopyLeavesTheFolderInGitAlone() throws Exception {
             startWithRemote();
             try (var factory = mockStatic(ControllerFactory.class,
-                    org.mockito.Mockito.RETURNS_DEEP_STUBS)) {
+                            org.mockito.Mockito.RETURNS_DEEP_STUBS);
+                    var database = EngineDatabase.listing(Map.of("ch-1", 1))) {
                 saveChannel("channel.xml");
                 String hash = plugin.commitPending("alice", "Channel");
                 Path copy = repoPath.resolve(".gitsync-pending/alice/channels/ch-1");

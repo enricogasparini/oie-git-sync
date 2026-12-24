@@ -304,7 +304,7 @@ class CodeTemplateContentTest {
                         return alice;
                     });
 
-            assertThrows(java.io.IOException.class,
+            assertThrows(IllegalStateException.class,
                     () -> plugin.commitPending("alice", "During a save"));
             assertNull(commitInRemote("refs/heads/work/alice"));
             assertEquals(1, plugin.getPending("alice").size());

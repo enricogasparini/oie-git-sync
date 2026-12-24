@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeout;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -63,8 +64,10 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.LocalDate;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Calendar;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -74,6 +77,9 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.apache.ibatis.session.SqlSessionManager;
 import org.eclipse.jgit.api.Git;
@@ -1890,8 +1896,10 @@ class EngineRoundTripTest {
     @Test
     void aChannelWithoutItsPendingCopyStaysPendingUntilDiscardedOrSavedAgain() throws Exception {
         use(source);
-        source.plugin.save(channel("c1"), ALICE);
-        source.plugin.save(channel("c2"), ALICE);
+        for (String id : List.of("c1", "c2")) {
+            source.channelRows.put(id, new Object[] {1, XML.serialize(channel(id))});
+            source.plugin.save(channel(id), ALICE);
+        }
         Path copy = source.clone.resolve(".gitsync-pending/alice/channels/c1");
         FileUtils.deleteRecursively(copy);
 
@@ -1912,6 +1920,333 @@ class EngineRoundTripTest {
         source.plugin.discardPending("alice", "alice");
         assertTrue(source.plugin.getPending("alice").isEmpty());
         assertNull(commit());
+    }
+
+    @Test
+    void aCommitRefusesAnOlderChannelAfterASaveHookFailed() throws Exception {
+        useRealChannelHooks();
+        saveRealChannel("c1", "return 'older';");
+        saveRealChannel("c2", "return 'other';");
+        try (var full = Mockito.mockConstruction(ArtifactSerializer.class, (serializer, context) ->
+                Mockito.doThrow(new IOException("No space left on device"))
+                        .when(serializer).serializeChannel(any()))) {
+            saveRealChannel("c1", "return 'newer';");
+        }
+        assertFalse(source.plugin.getSyncLog(1).get(0).isSuccess());
+
+        assertCommitRefused("'name c1'", "revision 1", "revision 2", "edit and save it again");
+        assertEquals(2, source.plugin.getPending("alice").size());
+
+        saveRealChannel("c1", "return 'newest';");
+        String commit = commit();
+        assertTrue(inGit(commit, "channels/c1/channel.xml").contains("newest"));
+        assertTrue(inGit(commit, "channels/c2/channel.xml").contains("other"));
+        assertTrue(source.plugin.getPending("alice").isEmpty());
+    }
+
+    @Test
+    void aCommitRefusesAChannelThatAnImportReplacedAndNoOther() throws Exception {
+        useRealChannelHooks();
+        saveRealChannel("c1", "return 'merged';");
+        saveRealChannel("c2", "return 'merged';");
+        merge(commit());
+
+        // An import that leaves the pending channel alone does not stop its commit.
+        saveRealChannel("c1", "return 'edited';");
+        changeMain(work -> {
+            Path file = work.resolve("channels/c2/channel.xml");
+            Files.writeString(file, Files.readString(file).replace("'merged'", "'from Git'"));
+        });
+        importOnSource("c2");
+        assertTrue(inGit(commit(), "channels/c1/channel.xml").contains("edited"));
+
+        saveRealChannel("c1", "return 'edited again';");
+        importOnSource("c1");
+        assertCommitRefused("'name c1'", "revision");
+        assertEquals(1, source.plugin.getPending("alice").size());
+        assertTrue(Files.readString(source.clone.resolve(
+                ".gitsync-pending/alice/channels/c1/channel.xml")).contains("edited again"));
+        source.plugin.discardPending("alice", "alice");
+        assertNull(commit());
+    }
+
+    private void importOnSource(String id) throws Exception {
+        PromotionRequest request = new PromotionRequest();
+        request.setFresh(true);
+        request.setDeploy(false);
+        request.setChannelIds(Set.of(id));
+        PromotionResult result = source.plugin.promote(request);
+        assertTrue(result.isSuccess(), String.valueOf(result.getErrors()));
+    }
+
+    @Test
+    void aCommitRefusesAChannelOrADeletionThatDoesNotMatchTheServer() throws Exception {
+        useRealChannelHooks();
+        saveRealChannel("c1", "return 1;");
+        merge(commit());
+
+        saveRealChannel("c1", "return 2;");
+        Object[] row = source.channelRows.remove("c1");
+        assertCommitRefused("'name c1'", "no longer has this channel");
+        source.channelRows.put("c1", row);
+
+        source.plugin.remove(channel("c1"), ALICE);
+        assertCommitRefused("'name c1'", "deletion is pending", "Delete it again");
+        source.channelRows.remove("c1");
+        String commit = commit();
+        assertNull(inGitHash(commit + ":channels/c1"));
+        assertTrue(source.plugin.getPending("alice").isEmpty());
+    }
+
+    @Test
+    void aCommitAsksThePrimaryDatabaseAndStopsIfThatFails() throws Exception {
+        useRealChannelHooks();
+        source.replica = new Server();
+        saveRealChannel("c1", "return 1;");
+        SqlSessionManager primary = SqlConfig.getInstance().getSqlSessionManager();
+        Mockito.doThrow(new IllegalStateException("database down"))
+                .when(primary).selectList(EngineRecords.CHANNELS);
+
+        IOException refusal = assertThrows(IOException.class, this::commit);
+
+        assertTrue(refusal.getMessage().contains("Nothing was committed"), refusal.getMessage());
+        assertNull(inGitHash("refs/heads/work/alice"));
+        assertEquals(1, source.plugin.getPending("alice").size());
+        assertEquals(refusal.getMessage(), source.plugin.getStatus().getLastError());
+        SqlSessionManager back = database(false);
+        when(SqlConfig.getInstance().getSqlSessionManager()).thenReturn(back);
+        assertNotNull(commit());
+    }
+
+    @Test
+    void anUnreadableManifestStopsTheCommitAndKeepsThePendingCopies() throws Exception {
+        useRealChannelHooks();
+        saveRealChannel("c1", "return 1;");
+        saveRealChannel("c2", "return 2;");
+        Path folder = source.clone.resolve(".gitsync-pending/alice");
+        Files.writeString(folder.resolve("manifest.json"), "");
+
+        saveRealChannel("c3", "return 3;");
+        assertFalse(source.plugin.getSyncLog(1).get(0).isSuccess());
+        IOException refusal = assertThrows(IOException.class, this::commit);
+
+        assertTrue(refusal.getMessage().contains("manifest.json"), refusal.getMessage());
+        assertEquals(refusal.getMessage(), source.plugin.getStatus().getLastError());
+        assertNull(inGitHash("refs/heads/work/alice"));
+        for (String id : List.of("c1", "c2")) {
+            assertTrue(Files.exists(folder.resolve("channels/" + id + "/channel.xml")));
+        }
+
+        Files.move(folder, root.resolve("aside"));
+        saveRealChannel("c3", "return 4;");
+        assertNotNull(commit());
+    }
+
+    /** Makes the engine's own channel controller call the hooks of the source server. */
+    private void useRealChannelHooks() throws Exception {
+        useRealChannelControllers();
+        when(extensions.getChannelPlugins()).thenReturn(Map.of("gitsync", source.plugin));
+    }
+
+    @Test
+    void aCommitThatWaitedForGitChecksTheServerAgain() throws Exception {
+        useRealChannelHooks();
+        saveRealChannel("c1", "return 'older';");
+        saveRealChannel("c2", "return 'other';");
+        Object[] row = source.channelRows.get("c1");
+        GitRepoManager manager = repoManager();
+        Object engineLock = source.channelController;
+        Thread committer = Thread.currentThread();
+        CountDownLatch locked = new CountDownLatch(1);
+        // Holds the Git lock as an import does, and stores a channel that no hook records.
+        Thread importer = new Thread(() -> {
+            try {
+                manager.withRepoLock(() -> {
+                    locked.countDown();
+                    while (!isWaitingIn(committer, "commitToBranch")) {
+                        Thread.onSpinWait();
+                    }
+                    synchronized (engineLock) {
+                        source.channelRows.put("c1", new Object[] {2, row[1]});
+                    }
+                    return null;
+                });
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        duringTheCommit(() -> {
+            importer.start();
+            assertTrue(locked.await(20, TimeUnit.SECONDS));
+        });
+
+        assertTimeout(Duration.ofSeconds(60),
+                () -> assertCommitRefused("'name c1'", "revision 1", "revision 2"));
+
+        importer.join();
+        assertCloneIsClean();
+        assertEquals(2, source.plugin.getPending("alice").size());
+        assertTrue(Files.readString(source.clone.resolve(
+                ".gitsync-pending/alice/channels/c1/channel.xml")).contains("older"));
+        saveRealChannel("c1", "return 'newest';");
+        assertTrue(inGit(commit(), "channels/c1/channel.xml").contains("newest"));
+    }
+
+    private static boolean isWaitingIn(Thread thread, String method) {
+        return thread.getState() == Thread.State.WAITING
+                && Arrays.stream(thread.getStackTrace())
+                        .anyMatch(frame -> frame.getMethodName().equals(method));
+    }
+
+    @Test
+    void anImportDuringACommitStopsTheCommit() throws Exception {
+        useRealChannelHooks();
+        saveRealChannel("c1", "return 'merged';");
+        String merged = commit();
+        merge(merged);
+        saveRealChannel("c1", "return 'edited';");
+        duringTheCommit(() -> importOnSource("c1"));
+
+        assertCommitRefused("'name c1'", "revision 2", "revision 3");
+
+        assertCloneIsClean();
+        assertEquals(merged, inGitHash("refs/heads/work/alice"));
+        assertEquals(1, source.plugin.getPending("alice").size());
+    }
+
+    @Test
+    void aRecordedSaveDuringACommitDoesNotStopIt() throws Exception {
+        useRealChannelHooks();
+        saveRealChannel("c1", "return 'first';");
+        duringTheCommit(() -> saveRealChannel("c1", "return 'second';"));
+
+        assertTrue(inGit(commit(), "channels/c1/channel.xml").contains("second"));
+
+        assertNull(commit());
+        assertTrue(source.plugin.getPending("alice").isEmpty());
+    }
+
+    @Test
+    void aChannelThatComesBackDuringTheCommitOfItsDeletionStopsIt() throws Exception {
+        useRealChannelHooks();
+        saveRealChannel("c1", "return 1;");
+        merge(commit());
+        Object[] row = source.channelRows.get("c1");
+        removeC1();
+        duringTheCommit(() -> source.channelRows.put("c1", row));
+        assertCommitRefused("'name c1'", "deletion is pending");
+        assertCloneIsClean();
+
+        source.channelRows.remove("c1");
+        duringTheCommit(() -> saveRealChannel("c1", "return 2;"));
+        assertCommitRefused("'name c1'", "Commit again");
+        assertCloneIsClean();
+        assertTrue(inGit(commit(), "channels/c1/channel.xml").contains("return 2;"));
+    }
+
+    private void removeC1() throws Exception {
+        source.channelController.removeChannel(
+                source.channelController.getChannelById("c1"), ALICE);
+    }
+
+    @Test
+    void aPendingDeletionOfALibraryThatTheServerHasStopsTheCommit() throws Exception {
+        save(source, List.of(library("A", "t1")), List.of(template("t1", "one")));
+        String merged = commit();
+        merge(merged);
+        removeLibraryA();
+        SyncGuard.runSuppressed(() ->
+                save(source, List.of(library("A", "t1")), List.of(template("t1", "back"))));
+
+        assertCommitRefused("code template library 'Library A'", "deletion is pending");
+
+        assertEquals(1, source.plugin.getPending("alice").size());
+        removeLibraryA();
+        assertNull(inGitHash(commit() + ":code-templates/A"));
+        assertTrue(source.plugin.getPending("alice").isEmpty());
+    }
+
+    private void removeLibraryA() throws Exception {
+        use(source);
+        assertTrue(source.controller.updateLibrariesAndTemplates(List.of(), Set.of("A"),
+                List.of(), Set.of("t1"), ALICE, true).isLibrariesSuccess());
+    }
+
+    @Test
+    void aCommitTakesTheCodeThatTheServerHoldsWhenItCopiesALibrary() throws Exception {
+        save(source, List.of(library("A", "t1")), List.of(template("t1", "one")));
+        duringTheCommit(() -> SyncGuard.runSuppressed(() ->
+                save(source, List.of(library("A", "t1")), List.of(template("t1", "two")))));
+
+        assertTrue(inGit(commit(), "code-templates/A/t1.xml").contains("two"));
+    }
+
+    @Test
+    void theAdviceForAnExcludedChannelWorks() throws Exception {
+        useRealChannelHooks();
+        saveRealChannel("c1", "return 1;");
+        saveRealChannel("c2", "return 2;");
+        Files.writeString(source.clone.resolve(".gitsync-ignore"), "c1");
+        source.plugin.update(new Properties());
+        saveRealChannel("c1", "return 3;");
+
+        IOException refusal = assertThrows(IOException.class, this::commit);
+
+        assertTrue(refusal.getMessage().contains(".gitsync-ignore"), refusal.getMessage());
+        assertFalse(refusal.getMessage().contains("edit and save"), refusal.getMessage());
+        assertTrue(refusal.getMessage().contains("Discard All"), refusal.getMessage());
+        source.plugin.discardPending("alice", "alice");
+        assertTrue(inGit(snapshot(), "channels/c2/channel.xml").contains("return 2;"));
+        saveRealChannel("c2", "return 4;");
+        assertNotNull(commit());
+    }
+
+    /** Runs the action once, at the user lookup that a commit makes after its first check. */
+    private void duringTheCommit(Step action) throws Exception {
+        User alice = new User();
+        alice.setId(7);
+        alice.setUsername("alice");
+        AtomicBoolean done = new AtomicBoolean();
+        when(ControllerFactory.getFactory().createUserController().getUser(any(), eq("alice")))
+                .thenAnswer(call -> {
+                    if (done.compareAndSet(false, true)) {
+                        action.run();
+                    }
+                    return alice;
+                });
+    }
+
+    private interface Step {
+        void run() throws Exception;
+    }
+
+    private GitRepoManager repoManager() throws Exception {
+        var field = GitSyncPlugin.class.getDeclaredField("repoManager");
+        field.setAccessible(true);
+        return (GitRepoManager) field.get(source.plugin);
+    }
+
+    /** Checks that a refused commit left the clone on its base branch, with nothing changed. */
+    private void assertCloneIsClean() throws Exception {
+        try (Git git = Git.open(source.clone.toFile())) {
+            assertEquals("main", git.getRepository().getBranch());
+            assertTrue(git.status().call().getUncommittedChanges().isEmpty());
+            assertTrue(git.status().call().getUntracked().stream()
+                    .allMatch(file -> file.startsWith(".gitsync-pending/")));
+            ObjectId local = git.getRepository().resolve("refs/heads/work/alice");
+            assertEquals(inGitHash("refs/heads/work/alice"), local == null ? null : local.getName());
+        }
+    }
+
+    private void assertCommitRefused(String... reasons) throws Exception {
+        String before = inGitHash("refs/heads/work/alice");
+        Exception e = assertThrows(IOException.class, this::commit);
+        for (String reason : reasons) {
+            assertTrue(e.getMessage().contains(reason), e.getMessage());
+        }
+        assertTrue(e.getMessage().startsWith("Nothing was committed"), e.getMessage());
+        assertEquals(before, inGitHash("refs/heads/work/alice"));
+        assertFalse(source.plugin.getSyncLog(1).get(0).isSuccess());
     }
 
     // -------------------------------------------------------------------
