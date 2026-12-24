@@ -531,7 +531,7 @@ class GitSyncPluginTest {
             plugin.init(baseProperties());
             plugin.start();
             try {
-                plugin.discardPending("alice");
+                plugin.discardPending("alice", "alice");
                 assertTrue(plugin.getUsersWithPending().isEmpty());
             } finally {
                 plugin.stop();
@@ -645,6 +645,25 @@ class GitSyncPluginTest {
                 org.mockito.Mockito.verify(templates).updateLibrariesAndTemplates(
                         any(), any(), any(), eq(java.util.Set.of("t2")), any(),
                         org.mockito.ArgumentMatchers.anyBoolean());
+            }
+        }
+
+        @Test
+        void aCommitForSomeoneElseNamesTheCaller() throws Exception {
+            startWithRemote();
+            try (var factory = mockStatic(ControllerFactory.class,
+                            org.mockito.Mockito.RETURNS_DEEP_STUBS);
+                    Git bare = Git.open(bareRepo.toFile())) {
+                saveChannel("channel.xml");
+                plugin.commitPending("alice", "Edit", "bob\nCommitted-by: eve");
+                saveChannel("channel.xml", "two.xml");
+                plugin.commitPending("alice", "Own edit", "alice");
+                var log = bare.log().add(bare.getRepository().resolve("refs/heads/work/alice"))
+                        .call().iterator();
+                assertEquals("Own edit", log.next().getFullMessage());
+                String message = log.next().getFullMessage();
+                assertTrue(message.startsWith("Edit\n\nCommitted-by: bob"), message);
+                assertFalse(message.contains("\nCommitted-by: eve"), message);
             }
         }
 

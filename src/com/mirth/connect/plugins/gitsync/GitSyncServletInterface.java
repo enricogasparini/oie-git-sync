@@ -7,6 +7,7 @@ package com.mirth.connect.plugins.gitsync;
 import com.mirth.connect.client.core.ClientException;
 import com.mirth.connect.client.core.api.BaseServletInterface;
 import com.mirth.connect.client.core.api.MirthOperation;
+import com.mirth.connect.client.core.api.Param;
 import com.mirth.connect.plugins.gitsync.model.GitSyncStatus;
 import com.mirth.connect.plugins.gitsync.model.PendingChangeList;
 import com.mirth.connect.plugins.gitsync.model.PromotionRequest;
@@ -111,7 +112,8 @@ public interface GitSyncServletInterface extends BaseServletInterface {
       display = "Commit pending changes",
       permission = PERMISSION_MANAGE)
   GitSyncStatus commitPending(
-      @QueryParam("username") String username, @QueryParam("message") String message)
+      @Param("username") @QueryParam("username") String username,
+      @Param("message") @QueryParam("message") String message)
       throws ClientException;
 
   @POST
@@ -121,5 +123,6 @@ public interface GitSyncServletInterface extends BaseServletInterface {
       name = "discardPending",
       display = "Discard pending changes",
       permission = PERMISSION_MANAGE)
-  GitSyncStatus discardPending(@QueryParam("username") String username) throws ClientException;
+  GitSyncStatus discardPending(@Param("username") @QueryParam("username") String username)
+      throws ClientException;
 }

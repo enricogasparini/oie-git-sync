@@ -858,11 +858,26 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     return pendingTracker.getUsersWithPending();
   }
 
-  public void discardPending(String username) throws IOException {
+  public void discardPending(String username, String caller) throws IOException {
     if (pendingTracker != null) {
       pendingTracker.clearPending(username);
-      logger.info("Discarded pending changes for user {}", LogSanitiser.clean(username));
+      logger.info(
+          "User {} discarded the pending changes of user {}",
+          LogSanitiser.clean(caller),
+          LogSanitiser.clean(username));
     }
+  }
+
+  /**
+   * Commits a user's pending changes on behalf of the caller. The commit is still authored by the
+   * user who made the changes, so if the caller is someone else, the message names them.
+   */
+  public String commitPending(String username, String customMessage, String caller)
+      throws Exception {
+    return commit(
+        username,
+        customMessage,
+        caller.equals(username) ? "" : "\n\nCommitted-by: " + LogSanitiser.clean(caller));
   }
 
   /**
@@ -873,6 +888,10 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
    * @return the hash of the commit made or pushed, or null if there was nothing to commit or push
    */
   public String commitPending(String username, String customMessage) throws Exception {
+    return commit(username, customMessage, "");
+  }
+
+  private String commit(String username, String customMessage, String trailer) throws Exception {
     if (!enabled) {
       throw new IllegalStateException("Git Sync is not enabled");
     }
@@ -922,9 +941,10 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     }
 
     String message =
-        customMessage != null && !customMessage.isBlank()
-            ? customMessage
-            : buildBatchCommitMessage(username, channelCount, libraryCount);
+        (customMessage != null && !customMessage.isBlank()
+                ? customMessage
+                : buildBatchCommitMessage(username, channelCount, libraryCount))
+            + trailer;
 
     // Changes that another user took over during this commit
     List<PendingChange> skipped = new ArrayList<>();

@@ -148,9 +148,9 @@ public class GitSyncServlet extends MirthServlet implements GitSyncServletInterf
   @Override
   public GitSyncStatus commitPending(String username, String message) {
     try {
-      String targetUser =
-          (username != null && !username.isBlank()) ? username : getCurrentUsername();
-      GitSyncPlugin.getInstance().commitPending(targetUser, message);
+      String caller = getCurrentUsername();
+      String targetUser = (username != null && !username.isBlank()) ? username : caller;
+      GitSyncPlugin.getInstance().commitPending(targetUser, message, caller);
       return GitSyncPlugin.getInstance().getStatus();
     } catch (Exception e) {
       logger.error("Commit pending failed", e);
@@ -161,9 +161,9 @@ public class GitSyncServlet extends MirthServlet implements GitSyncServletInterf
   @Override
   public GitSyncStatus discardPending(String username) {
     try {
-      String targetUser =
-          (username != null && !username.isBlank()) ? username : getCurrentUsername();
-      GitSyncPlugin.getInstance().discardPending(targetUser);
+      String caller = getCurrentUsername();
+      String targetUser = (username != null && !username.isBlank()) ? username : caller;
+      GitSyncPlugin.getInstance().discardPending(targetUser, caller);
       return GitSyncPlugin.getInstance().getStatus();
     } catch (Exception e) {
       throw new MirthApiException(e);

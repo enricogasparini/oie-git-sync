@@ -1834,7 +1834,7 @@ class EngineRoundTripTest {
 
         source.plugin.save(channel("c1"), ALICE);
         FileUtils.deleteRecursively(copy);
-        source.plugin.discardPending("alice");
+        source.plugin.discardPending("alice", "alice");
         assertTrue(source.plugin.getPending("alice").isEmpty());
         assertNull(commit());
     }
