@@ -340,4 +340,48 @@ class RepositorySafetyTest {
         manager.init(url);
         assertNotNull(commit(BRANCH, "channels/a.xml"));
     }
+
+    // --- Deletions ---
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void aDeletionStaysPendingWhileAnotherBranchHasTheChannel(boolean push) throws Exception {
+        manager.setPushEnabled(push);
+        manager.init(url);
+        commit("day1/alice", "channels/X/channel.xml");
+        manager.close();
+        GitSyncPlugin plugin = new GitSyncPlugin();
+        Properties settings = settings(plugin);
+        settings.setProperty(GitSyncProperties.PUSH_ENABLED, String.valueOf(push));
+        plugin.init(settings);
+        plugin.start();
+        try (var factory = mockStatic(ControllerFactory.class, RETURNS_DEEP_STUBS)) {
+            PendingChangeTracker tracker = new PendingChangeTracker(clone);
+            tracker.recordDelete("alice", PendingChange.Type.CHANNEL, "X", "Orders", true);
+            tracker.recordDelete("alice", PendingChange.Type.CHANNEL, "never", "Never", true);
+            tracker.recordModify("alice", new PendingChange(PendingChange.Type.CHANNEL, "Y", "Y",
+                            PendingChange.Action.MODIFY, 1),
+                    dir -> write(dir, "channels/Y/channel.xml", "<y/>"));
+
+            IllegalStateException kept = assertThrows(IllegalStateException.class,
+                    () -> plugin.commitPending("alice", "Day 2"));
+            assertTrue(kept.getMessage().contains("'Orders' is still on day1/alice"),
+                    kept.getMessage());
+            assertTrue(kept.getMessage().startsWith("Committed the other changes"));
+            List<PendingChange> pending = plugin.getPending("alice").getChanges();
+            assertEquals(List.of("X"), pending.stream().map(PendingChange::getId).toList());
+
+            // Once the other branch is gone, the deletion has nothing left to do.
+            try (Git git = Git.open(clone.toFile()); Git remote = Git.open(bare.toFile())) {
+                git.branchDelete().setBranchNames("day1/alice").setForce(true).call();
+                if (push) {
+                    remote.branchDelete().setBranchNames("day1/alice").setForce(true).call();
+                }
+            }
+            plugin.commitPending("alice", "Day 2");
+            assertTrue(plugin.getPending("alice").isEmpty());
+        } finally {
+            plugin.stop();
+        }
+    }
 }

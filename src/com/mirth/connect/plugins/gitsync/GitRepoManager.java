@@ -13,6 +13,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
@@ -1067,6 +1068,53 @@ public class GitRepoManager {
         count++;
       }
       return count;
+    }
+  }
+
+  /**
+   * Returns the other branches that still hold a folder and are not merged into the base branch, so
+   * that merging one would bring the folder back. Reads the clone only.
+   */
+  public List<String> getOtherBranchesWith(String path, String targetBranch) throws IOException {
+    gitLock.lock();
+    try {
+      Repository repo = git.getRepository();
+      Map<String, ObjectId> tips = new TreeMap<>();
+      if (hasRemote()) {
+        String prefix = "refs/remotes/" + remoteName + "/";
+        for (Ref ref : repo.getRefDatabase().getRefsByPrefix(prefix)) {
+          tips.put(ref.getName().substring(prefix.length()), ref.getObjectId());
+        }
+        for (UnpushedBranch local : getUnpushedBranches()) {
+          Ref ref = repo.exactRef("refs/heads/" + local.getName());
+          tips.put(local.getName(), ref.getObjectId());
+        }
+      } else {
+        for (Ref ref : repo.getRefDatabase().getRefsByPrefix("refs/heads/")) {
+          tips.put(ref.getName().substring("refs/heads/".length()), ref.getObjectId());
+        }
+      }
+      tips.remove(branch);
+      tips.remove(targetBranch);
+      tips.remove("HEAD");
+      ObjectId base = remoteTip(branch);
+      List<String> found = new ArrayList<>();
+      for (Map.Entry<String, ObjectId> tip : tips.entrySet()) {
+        try (RevWalk walk = new RevWalk(repo)) {
+          RevCommit commit = walk.parseCommit(tip.getValue());
+          try (TreeWalk folderInTree = TreeWalk.forPath(repo, path, commit.getTree())) {
+            if (folderInTree != null && !contains(base, commit)) {
+              found.add(tip.getKey());
+            }
+          }
+        } catch (IOException e) {
+          // One damaged branch must not stop work on the others.
+          logger.warn("Could not read branch {}: {}", tip.getKey(), e.getMessage());
+        }
+      }
+      return found;
+    } finally {
+      gitLock.unlock();
     }
   }
 

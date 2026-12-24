@@ -46,6 +46,7 @@ import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
@@ -897,11 +898,7 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
       // Defence in depth: IDs come from the on-disk manifest; never build repo paths from an ID
       // that could contain path separators or dot segments.
       ArtifactSerializer.requireSafeId(change.getId());
-      String path =
-          switch (change.getType()) {
-            case CHANNEL -> "channels/" + change.getId();
-            case CODE_TEMPLATE_LIBRARY -> "code-templates/" + change.getId();
-          };
+      String path = pathOf(change);
       if (change.getAction() == PendingChange.Action.DELETE) {
         pathsToRemove.add(path);
       } else {
@@ -920,6 +917,8 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
                 : buildBatchCommitMessage(username, channelCount, libraryCount))
             + trailer;
 
+    // Deletions of something that the target branch does not have
+    List<PendingChange> absent = new ArrayList<>();
     // Changes that another user took over during this commit
     List<PendingChange> skipped = new ArrayList<>();
 
@@ -928,14 +927,11 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
         (Path workingTreeRoot) -> {
           for (PendingChange change : pending.getChanges()) {
             if (change.getAction() == PendingChange.Action.DELETE) {
-              Path targetPath =
-                  switch (change.getType()) {
-                    case CHANNEL -> workingTreeRoot.resolve("channels").resolve(change.getId());
-                    case CODE_TEMPLATE_LIBRARY ->
-                        workingTreeRoot.resolve("code-templates").resolve(change.getId());
-                  };
+              Path targetPath = workingTreeRoot.resolve(pathOf(change));
               if (Files.exists(targetPath)) {
                 FileUtils.deleteRecursively(targetPath);
+              } else {
+                absent.add(change);
               }
             } else {
               // Replaces the whole folder, so a template deleted from a library goes from Git too.
@@ -1005,9 +1001,56 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
     // Clear exactly the snapshot of changes that was flushed (a null hash means the flush
     // produced no diff, which still consumes the snapshot). Changes recorded by save hooks while
     // the Git operations were in flight are preserved for the next commit rather than wiped.
-    pendingTracker.clearPending(username, pending.getChanges());
+    // A deletion stays pending while another branch could still bring the artefact back.
+    Map<PendingChange, List<String>> kept = findUnfinishedDeletions(absent, targetBranch);
+    pendingTracker.clearPending(
+        username, pending.getChanges().stream().filter(c -> !kept.containsKey(c)).toList());
+    if (!kept.isEmpty()) {
+      throw keptDeletions(kept, hash);
+    }
 
     return hash;
+  }
+
+  private Map<PendingChange, List<String>> findUnfinishedDeletions(
+      List<PendingChange> absent, String targetBranch) throws IOException {
+    Map<PendingChange, List<String>> kept = new LinkedHashMap<>();
+    for (PendingChange change : absent) {
+      List<String> branches = repoManager.getOtherBranchesWith(pathOf(change), targetBranch);
+      if (!branches.isEmpty()) {
+        kept.put(change, branches);
+      }
+    }
+    return kept;
+  }
+
+  private IllegalStateException keptDeletions(Map<PendingChange, List<String>> kept, String hash) {
+    List<String> details = new ArrayList<>();
+    kept.forEach(
+        (change, branches) ->
+            details.add(
+                describe(artifactType(change), change.getName())
+                    + " is still on "
+                    + String.join(", ", branches)));
+    String message =
+        (hash == null
+                ? "Nothing was committed. "
+                : "Committed the other changes (" + GitRepoManager.shortHash(hash) + "). ")
+            + "A deletion stays pending, because merging another branch would bring the artefact"
+            + " back: "
+            + String.join("; ", details)
+            + ". Merge that branch or delete it, then commit again. To drop the deletion, click"
+            + " Discard All";
+    status.recordFailure(message);
+    logger.warn(LogSanitiser.clean(message));
+    return new IllegalStateException(message);
+  }
+
+  private static String pathOf(PendingChange change) {
+    return switch (change.getType()) {
+      case CHANNEL -> "channels/" + change.getId();
+      case CODE_TEMPLATE_LIBRARY -> "code-templates/" + change.getId();
+    };
   }
 
   private String resolveBranchPattern(String username) {
