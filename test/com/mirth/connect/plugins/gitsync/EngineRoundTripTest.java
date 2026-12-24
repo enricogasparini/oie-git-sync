@@ -1578,6 +1578,36 @@ class EngineRoundTripTest {
         assertEquals(commit, lastPromoted());
     }
 
+    @Test
+    void aSettingsSaveDuringAnImportKeepsWhatBothChanged() throws Exception {
+        newVersionOfC1();
+        use(target);
+        Properties changed = new Properties();
+        changed.putAll(properties());
+        changed.setProperty(GitSyncProperties.ENVIRONMENT_NAME, "new");
+        ControllerFactory shared = ControllerFactory.getFactory();
+        Thread save = new Thread(() -> {
+            try (var factory = mockStatic(ControllerFactory.class)) {
+                factory.when(ControllerFactory::getFactory).thenReturn(shared);
+                target.plugin.update(changed);
+            }
+        });
+        target.channelController = spy(target.channelController);
+        doAnswer(call -> {
+            startAndWait(save);
+            return call.callRealMethod();
+        }).when(target.channelController).updateChannel(any(), any(), anyBoolean(), any());
+
+        assertClean(promote(true));
+        save.join();
+
+        for (Properties held : List.of(properties(), target.settings)) {
+            assertEquals("new", held.getProperty(GitSyncProperties.ENVIRONMENT_NAME));
+            assertEquals(inGitHash("main"),
+                    held.getProperty(GitSyncProperties.LAST_PROMOTED_COMMIT));
+        }
+    }
+
     private static void startAndWait(Thread thread) {
         thread.start();
         try {
