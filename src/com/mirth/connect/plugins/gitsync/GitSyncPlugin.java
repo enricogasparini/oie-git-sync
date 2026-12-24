@@ -607,7 +607,10 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
                 "channels",
                 "all channels",
                 () -> {
-                  for (Channel channel : channelController.getChannels(null)) {
+                  List<Channel> channels = channelController.getChannels(null);
+                  EngineRecords.requireAllLoaded(
+                      EngineRecords.CHANNELS, channels, Channel::getId, this::isIgnored);
+                  for (Channel channel : channels) {
                     if (isIgnored(channel.getId())) continue;
                     export(
                         syncRecords,
@@ -630,7 +633,10 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
                   "all channel groups",
                   () -> {
                     List<ChannelGroup> groups = channelController.getChannelGroups(null);
-                    for (ChannelGroup group : groups != null ? groups : List.<ChannelGroup>of()) {
+                    groups = groups != null ? groups : List.of();
+                    EngineRecords.requireAllLoaded(
+                        EngineRecords.CHANNEL_GROUPS, groups, ChannelGroup::getId, id -> false);
+                    for (ChannelGroup group : groups) {
                       export(
                           syncRecords,
                           ArtifactType.CHANNEL_GROUP,
@@ -655,8 +661,11 @@ public class GitSyncPlugin implements ServicePlugin, ChannelPlugin, CodeTemplate
                 "code-templates",
                 "all code template libraries",
                 () -> {
-                  for (CodeTemplateLibrary summary :
-                      codeTemplateController.getLibraries(null, false)) {
+                  List<CodeTemplateLibrary> libraries =
+                      codeTemplateController.getLibraries(null, false);
+                  EngineRecords.requireAllLoaded(
+                      EngineRecords.LIBRARIES, libraries, CodeTemplateLibrary::getId, id -> false);
+                  for (CodeTemplateLibrary summary : libraries) {
                     export(
                         syncRecords,
                         ArtifactType.CODE_TEMPLATE_LIBRARY,
