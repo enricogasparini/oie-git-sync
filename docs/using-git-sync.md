@@ -60,7 +60,7 @@ After you save, refresh the panel. The status bar shows **Active** once the plug
 4. Click **Commit**.
 5. Open a pull request from the branch. If push is off, the branch is only in the local clone.
 
-**Discard All** in the same dialog empties your pending changes. You cannot undo it, but the channels in OIE do not change.
+**Discard All** in the same dialog empties your pending changes. You cannot undo it, but the channels in OIE do not change. If the plugin cannot read the list of your pending changes, **Commit to Git** shows the error and then offers **Discard All**.
 
 If another user saves the same channel or library after you, the pending change moves from your list to theirs. This matches the OIE rule that the last save wins.
 

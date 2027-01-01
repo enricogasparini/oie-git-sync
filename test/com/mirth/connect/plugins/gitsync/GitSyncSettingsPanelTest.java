@@ -6,18 +6,27 @@ package com.mirth.connect.plugins.gitsync;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.mirth.connect.client.core.ClientException;
+import com.mirth.connect.model.converters.ObjectXMLSerializer;
 import com.mirth.connect.plugins.gitsync.model.GitSyncStatus;
 import com.mirth.connect.plugins.gitsync.model.PromotionResult;
 import com.mirth.connect.plugins.gitsync.model.UnpushedBranch;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 
 import javax.swing.JLabel;
 import javax.swing.JPanel;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 class GitSyncSettingsPanelTest {
 
@@ -91,6 +100,33 @@ class GitSyncSettingsPanelTest {
     void aCommitThatChangedNothingNamesNoCommit() {
         assertFalse(GitSyncSettingsPanel.commitOutcome("abc", "abc").contains("abc"));
         assertTrue(GitSyncSettingsPanel.commitOutcome(null, "abc").contains("abc"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "not JSON", "{}", "{\"changes\":[]}"})
+    void offersADiscardIfTheServerCannotUseTheList(String damaged, @TempDir Path clone)
+            throws Exception {
+        PendingChangeTracker tracker = new PendingChangeTracker(clone);
+        Path copies = Files.createDirectories(tracker.getUserDir("alice").resolve("channels/c1"));
+        Files.writeString(copies.resolve("channel.xml"), "<channel/>");
+        Files.writeString(tracker.getUserDir("alice").resolve("manifest.json"), damaged);
+        IOException refusal =
+                assertThrows(IOException.class, () -> tracker.getPending("alice"));
+
+        // The engine sends the error as XML. The console may not rebuild it, but keeps its text.
+        Throwable received = ObjectXMLSerializer.getInstance().deserialize(
+                "<java.io.IOException><detailMessage>" + refusal.getMessage()
+                        + "</detailMessage></java.io.IOException>", Throwable.class);
+
+        assertTrue(GitSyncSettingsPanel.isListUnusable(
+                new ClientException("Method failed", received)));
+    }
+
+    @Test
+    void offersNoDiscardAfterAnyOtherError() {
+        assertFalse(GitSyncSettingsPanel.isListUnusable(
+                new ClientException("Method failed", new IOException("Connection reset"))));
+        assertFalse(GitSyncSettingsPanel.isListUnusable(new ClientException((String) null)));
     }
 
     @Test

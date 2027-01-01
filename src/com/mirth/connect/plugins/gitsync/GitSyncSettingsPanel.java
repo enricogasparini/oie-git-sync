@@ -47,6 +47,7 @@ import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
 import javax.swing.table.DefaultTableModel;
 import net.miginfocom.swing.MigLayout;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 
 public class GitSyncSettingsPanel extends AbstractSettingsPanel {
 
@@ -705,11 +706,14 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
 
     SwingWorker<PendingChangeList, Void> worker =
         new SwingWorker<PendingChangeList, Void>() {
+          private boolean listUnusable;
+
           @Override
           public PendingChangeList doInBackground() {
             try {
               return parent.mirthClient.getServlet(GitSyncServletInterface.class).getPending(null);
             } catch (Exception e) {
+              listUnusable = isListUnusable(e);
               parent.alertThrowable(parent, e);
               return null;
             }
@@ -720,7 +724,14 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
             parent.stopWorking(workingId);
             try {
               PendingChangeList pending = get();
-              if (pending == null || pending.isEmpty()) {
+              if (pending == null) {
+                // The user has seen the error.
+                if (listUnusable) {
+                  offerDiscard();
+                }
+                return;
+              }
+              if (pending.isEmpty()) {
                 parent.alertInformation(parent, "You have no pending changes to commit.");
                 return;
               }
@@ -731,6 +742,38 @@ public class GitSyncSettingsPanel extends AbstractSettingsPanel {
           }
         };
     worker.execute();
+  }
+
+  /**
+   * Returns true if the server answered that it cannot use the list of pending changes. Only then
+   * does a discard help: after any other error, such as a lost connection, the list may be good.
+   */
+  static boolean isListUnusable(Throwable error) {
+    return ExceptionUtils.getThrowableList(error).stream()
+        .map(Throwable::getMessage)
+        .anyMatch(message -> message != null && message.contains(PendingChangeList.UNUSABLE_LIST));
+  }
+
+  /** Offers Discard All without the commit dialog, which needs the list of pending changes. */
+  private void offerDiscard() {
+    Object[] options = {"Discard All", "Cancel"};
+    int choice =
+        JOptionPane.showOptionDialog(
+            parent,
+            "The plugin cannot use the list of your pending changes, so you cannot commit.\n\n"
+                + "To keep the copies of your changes, click Cancel and do what the error said.\n"
+                + "Discard All deletes the list and the copies. This cannot be undone.\n\n"
+                + "(The channels in OIE are not affected. After Discard All, use Snapshot to Git\n"
+                + "to export what the server holds.)",
+            "Discard Pending Changes",
+            JOptionPane.DEFAULT_OPTION,
+            JOptionPane.WARNING_MESSAGE,
+            null,
+            options,
+            options[1]);
+    if (choice == 0) {
+      executeDiscard();
+    }
   }
 
   private void showCommitDialog(PendingChangeList pending) {

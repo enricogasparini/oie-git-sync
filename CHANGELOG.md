@@ -136,7 +136,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   copies it. Before, it could miss a change made while it waited for Git.
 - If the plugin cannot read a user's list of pending changes, or the list is
   missing or empty beside copies of changes, it now refuses that user's commits
-  and keeps the copies. Before, the next commit deleted them.
+  and keeps the copies. Before, the next commit deleted them. **Commit to Git**
+  shows the error, then offers **Discard All**.
+- If two commits for the same user run at the same moment, the second no longer
+  says that someone saved a deleted channel or library again.
 - A status request that waits while a clone starts now answers without waiting for
   the clone.
 - A commit now checks that it is on the branch that reached the remote. Before,
