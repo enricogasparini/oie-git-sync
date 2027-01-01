@@ -2139,9 +2139,28 @@ class EngineRoundTripTest {
 
         source.channelRows.remove("c1");
         duringTheCommit(() -> saveRealChannel("c1", "return 2;"));
-        assertCommitRefused("'name c1'", "Commit again");
+        assertCommitRefused("'name c1'", "saved again during the commit", "Commit again");
         assertCloneIsClean();
         assertTrue(inGit(commit(), "channels/c1/channel.xml").contains("return 2;"));
+    }
+
+    @Test
+    void aSecondCommitOfTheSameDeletionDoesNotBlameASave() throws Exception {
+        useRealChannelHooks();
+        saveRealChannel("c1", "return 1;");
+        merge(commit());
+        removeC1();
+        // The first commit finishes while the second one waits, and takes the deletion with it.
+        duringTheCommit(this::commit);
+
+        IOException refusal = assertThrows(IOException.class, this::commit);
+
+        assertTrue(refusal.getMessage().contains("stopped being pending"), refusal.getMessage());
+        assertFalse(refusal.getMessage().contains("saved again"), refusal.getMessage());
+        assertCloneIsClean();
+        assertNull(inGitHash("refs/heads/work/alice:channels/c1"));
+        assertTrue(source.plugin.getPending("alice").isEmpty());
+        assertNull(commit());
     }
 
     private void removeC1() throws Exception {

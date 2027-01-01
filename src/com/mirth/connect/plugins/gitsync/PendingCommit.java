@@ -130,7 +130,15 @@ final class PendingCommit {
       PendingChange current =
           now.stream().filter(c -> c.getId().equals(change.getId())).findFirst().orElse(null);
       if (change.getAction() == Action.DELETE) {
-        if (current == null || current.getAction() != Action.DELETE) {
+        if (current == null) {
+          outdated.add(
+              ServerMatch.failure(
+                  change,
+                  "its deletion stopped being pending for this user during the commit. Another"
+                      + " commit may have included it, or someone may have discarded it, or another"
+                      + " user may have saved or deleted it since. If you still have pending"
+                      + " changes, commit again."));
+        } else if (current.getAction() != Action.DELETE) {
           outdated.add(
               ServerMatch.failure(change, "it was saved again during the commit. Commit again."));
         }

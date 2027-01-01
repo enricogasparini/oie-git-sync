@@ -455,7 +455,7 @@ public class PendingChangeTracker {
     return new IOException(
         "Cannot use "
             + folder.resolve(MANIFEST_FILE)
-            + " in the local clone, which lists the pending changes of this user: "
+            + PendingChangeList.UNUSABLE_LIST
             + reason
             + ". The plugin kept the copies beside it, but can neither commit them nor record new"
             + " changes. Restore the file from a backup, or move the folder "

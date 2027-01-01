@@ -14,6 +14,13 @@ public class PendingChangeList implements Serializable {
 
   private static final long serialVersionUID = 1L;
 
+  /**
+   * Part of the error for a list that the plugin cannot use. The console gets only the text of an
+   * error, so it looks for this to offer Discard All.
+   */
+  public static final String UNUSABLE_LIST =
+      " in the local clone, which lists the pending changes of this user: ";
+
   private String username;
   private int version = 1;
   private String updated;
